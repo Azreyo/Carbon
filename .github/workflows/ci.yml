@@ -16,6 +16,31 @@ jobs:
       C_INCLUDE_PATH: /usr/include:/usr/local/include
       LIBRARY_PATH: /usr/lib:/usr/local/lib:/usr/lib/x86_64-linux-gnu
     steps:
+      - name: Install build dependencies
+        run: |
+          set -e
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
+            $SUDO apt-get install -y \
+              build-essential \
+              libssl-dev \
+              libmagic-dev \
+              libnghttp2-dev \
+              pkg-config \
+              file || true
+          elif command -v apk >/dev/null 2>&1; then
+            $SUDO apk update || true
+            $SUDO apk add --no-cache \
+              build-base \
+              openssl-dev \
+              file-dev \
+              nghttp2-dev \
+              zlib-dev \
+              pkgconf \
+              file || true
+          fi
       - uses: actions/checkout@v4
       - name: Build project
         run: make clean && make INCLUDES="-I/usr/include -I/usr/local/include" || make INCLUDES="-I/usr/include -I/usr/local/include"
@@ -32,6 +57,31 @@ jobs:
       C_INCLUDE_PATH: /usr/include:/usr/local/include
       LIBRARY_PATH: /usr/lib:/usr/local/lib:/usr/lib/x86_64-linux-gnu
     steps:
+      - name: Ensure test dependencies
+        run: |
+          set -e
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
+            $SUDO apt-get install -y \
+              build-essential \
+              libssl-dev \
+              libmagic-dev \
+              libnghttp2-dev \
+              pkg-config \
+              file || true
+          elif command -v apk >/dev/null 2>&1; then
+            $SUDO apk update || true
+            $SUDO apk add --no-cache \
+              build-base \
+              openssl-dev \
+              file-dev \
+              nghttp2-dev \
+              zlib-dev \
+              pkgconf \
+              file || true
+          fi
       - uses: actions/checkout@v4
       - name: Build and run tests
         run: |
@@ -45,6 +95,18 @@ jobs:
   security-scan:
     runs-on: ubuntu-latest
     steps:
+      - name: Install security tools
+        run: |
+          set -e
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
+            $SUDO apt-get install -y flawfinder cppcheck || true
+          elif command -v apk >/dev/null 2>&1; then
+            $SUDO apk update || true
+            $SUDO apk add --no-cache cppcheck || true
+          fi
       - uses: actions/checkout@v4
       - name: Run Flawfinder
         run: |
@@ -58,6 +120,18 @@ jobs:
   code-quality:
     runs-on: ubuntu-latest
     steps:
+      - name: Install code quality tools
+        run: |
+          set -e
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+          if command -v apt-get >/dev/null 2>&1; then
+            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
+            $SUDO apt-get install -y cppcheck clang-format clang-tidy || true
+          elif command -v apk >/dev/null 2>&1; then
+            $SUDO apk update || true
+            $SUDO apk add --no-cache cppcheck clang-extra-tools || true
+          fi
       - uses: actions/checkout@v4
       - name: Run Cppcheck
         run: |
