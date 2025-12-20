@@ -55,7 +55,7 @@ typedef struct
 } LogConfig;
 
 // Initialize the logging system
-void log_init(LogConfig* config);
+void log_init(const LogConfig* config);
 
 // Cleanup logging system
 void log_cleanup(void);
