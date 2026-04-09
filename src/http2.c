@@ -258,6 +258,8 @@ static int on_frame_recv_callback(nghttp2_session* session,
                 {
                     close(fd);
                     free(mime_type);
+                    stream_data->mime_type = NULL;  // Prevent double-free in cleanup
+                    stream_data->fd = -1;           // Mark fd as already closed
                     log_event("HTTP/2: Memory allocation failed");
                     break;
                 }
@@ -403,8 +405,12 @@ static int on_begin_headers_callback(nghttp2_session* session,
     stream_data->stream_id = frame->hd.stream_id;
     stream_data->fd = -1;
 
-    nghttp2_session_set_stream_user_data(session, frame->hd.stream_id, stream_data);
-    free(stream_data);
+    if (nghttp2_session_set_stream_user_data(session, frame->hd.stream_id, stream_data) != 0)
+    {
+        free(stream_data);
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
+
     return 0;
 }
 

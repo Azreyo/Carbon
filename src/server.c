@@ -528,12 +528,11 @@ static int is_websocket_upgrade(const char* request)
 // Handle WebSocket connection
 static void* handle_websocket(void* arg)
 {
-    ws_connection_t* conn = (ws_connection_t*)arg;
+    ws_connection_t* conn = arg;
 
-
-    // Remove socket timeout for WebSocket (connections should stay open)
+    // Remove socket timeout for WebSocket
     struct timeval ws_timeout;
-    ws_timeout.tv_sec = 0; // No timeout - wait indefinitely
+    ws_timeout.tv_sec = 0;
     ws_timeout.tv_usec = 0;
     setsockopt(conn->socket_fd, SOL_SOCKET, SO_RCVTIMEO, &ws_timeout, sizeof(ws_timeout));
 
@@ -571,18 +570,19 @@ static void* handle_websocket(void* arg)
         if (parsed < 0)
         {
             log_event("Failed to parse WebSocket frame");
-            free(payload);
+            free(payload);  // Safe - only frees if allocated
             ws_close_connection(conn, 1002);
             free(conn);
             pthread_exit(NULL);
         }
+
+        bool should_exit = false;
 
         switch (header.opcode)
         {
         case WS_OPCODE_TEXT:
             if (ws_is_valid_utf8(payload, header.payload_length))
             {
-                // Echo back the text message
                 ws_send_frame(conn, WS_OPCODE_TEXT, payload, header.payload_length);
                 log_event("WebSocket text frame received and echoed");
             }
@@ -593,7 +593,6 @@ static void* handle_websocket(void* arg)
             break;
 
         case WS_OPCODE_BINARY:
-            // Echo back binary data
             ws_send_frame(conn, WS_OPCODE_BINARY, payload, header.payload_length);
             log_event("WebSocket binary frame received and echoed");
             break;
@@ -605,22 +604,29 @@ static void* handle_websocket(void* arg)
 
         case WS_OPCODE_CLOSE:
             log_event("WebSocket close frame received");
-            free(payload);
-            ws_close_connection(conn, 1000);
-            free(conn);
-            pthread_exit(NULL);
+            should_exit = true;
+            break;
 
         default:
             break;
         }
 
         free(payload);
+        payload = NULL;
+
+        if (should_exit)
+        {
+            ws_close_connection(conn, 1000);
+            free(conn);
+            pthread_exit(NULL);
+        }
     }
 
     ws_close_connection(conn, 1000);
     free(conn);
     pthread_exit(NULL);
 }
+
 
 void* handle_http_client(void* arg)
 {
@@ -1066,7 +1072,7 @@ void* handle_http_client(void* arg)
         done_serving:
             continue;
         }
-        else if (bytes_received < 0)
+        if (bytes_received < 0)
         {
             break;
         }
@@ -1081,7 +1087,7 @@ cleanup:
 
 void* handle_https_client(void* arg)
 {
-    int client_socket = *((int*)arg);
+    int client_socket = *(int*)arg;
     free(arg);
 
     SSL* ssl = SSL_new(ssl_ctx);
@@ -1176,17 +1182,14 @@ void* handle_https_client(void* arg)
         log_event("SSL_read failed");
         goto cleanup;
     }
-    else if (bytes_received == 0)
+    if (bytes_received == 0)
     {
         log_event("Client closed connection");
         goto cleanup;
     }
-    else
-    {
-        buffer[bytes_received] = '\0';
-        log_event("Received HTTPS request:");
-        log_event(buffer);
-    }
+    buffer[bytes_received] = '\0';
+    log_event("Received HTTPS request:");
+    log_event(buffer);
 
     // Check for WebSocket upgrade request on HTTPS
     if (config.enable_websocket && is_websocket_upgrade(buffer))
@@ -1220,19 +1223,13 @@ void* handle_https_client(void* arg)
                 handle_websocket(ws_conn);
                 pthread_exit(NULL);
             }
-            else
-            {
-                SSL_shutdown(ssl);
-                SSL_free(ssl);
-                close(client_socket);
-                pthread_exit(NULL);
-            }
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            close(client_socket);
+            pthread_exit(NULL);
         }
-        else
-        {
-            log_event("Secure WebSocket handshake failed");
-            goto cleanup;
-        }
+        log_event("Secure WebSocket handshake failed");
+        goto cleanup;
     }
 
     char method[8], url[256], protocol[16];
@@ -1791,7 +1788,6 @@ void* worker_thread(void* arg)
                 *socket_ptr = task->socket_fd;
                 handle_https_client(socket_ptr);
             }
-            free(socket_ptr);
         }
         else
         {
