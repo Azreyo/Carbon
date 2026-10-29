@@ -90,7 +90,9 @@ jobs:
           test -f server && echo "✓ Server binary built successfully"
           # Basic smoke tests - verify it's a valid ELF executable
           file server | grep -q "ELF.*executable" && echo "✓ Server executable is valid"
-          echo "✓ All tests passed"
+          # Black-box tests against a running server (plain HTTP, then TLS/HTTP/2)
+          make test
+          make test-tls
 
   security-scan:
     runs-on: ubuntu-latest

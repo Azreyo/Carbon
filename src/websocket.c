@@ -2,20 +2,42 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <openssl/evp.h>
 #include <openssl/bio.h>
 #include <openssl/buffer.h>
-#include <arpa/inet.h>
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #define SHA1_DIGEST_LENGTH 20
 
+// Case-insensitive substring search
+static const char* ws_stristr(const char* haystack, const char* needle)
+{
+    size_t needle_len = strlen(needle);
+    for (const char* p = haystack; *p; p++)
+    {
+        if (strncasecmp(p, needle, needle_len) == 0)
+            return p;
+    }
+    return NULL;
+}
+
 // Base64 encode function
 static char* base64_encode(const unsigned char* input, int length)
 {
-    BIO *bmem = BIO_new(BIO_s_mem()), *b64 = BIO_new(BIO_f_base64());;
+    BIO* bmem = BIO_new(BIO_s_mem());
+    BIO* b64 = BIO_new(BIO_f_base64());
+    if (!bmem || !b64)
+    {
+        BIO_free(bmem);
+        BIO_free(b64);
+        return NULL;
+    }
     BUF_MEM* bptr;
     b64 = BIO_push(b64, bmem);
     BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
@@ -74,34 +96,47 @@ char* ws_generate_accept_key(const char* client_key)
     return base64_encode(hash, (int)hash_len);
 }
 
+// Extracts a header value (trimmed, NUL-terminated) into out. Returns 0 on success.
+static int get_header(const char* request, const char* name, char* out, size_t out_size)
+{
+    const char* p = ws_stristr(request, name);
+    if (!p)
+        return -1;
+    p += strlen(name);
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    const char* end = strstr(p, "\r\n");
+    if (!end)
+        return -1;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+        end--;
+
+    size_t len = (size_t)(end - p);
+    if (len == 0 || len >= out_size)
+        return -1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 0;
+}
+
 // Handle WebSocket handshake
 int ws_handle_handshake(int client_socket, const char* request, char* response, size_t response_size)
 {
     (void)client_socket; // Unused in this implementation
 
-    // Extract Sec-WebSocket-Key from request
-    const char* key_header = "Sec-WebSocket-Key: ";
-    char* key_start = strstr(request, key_header);
-    if (!key_start)
-    {
-        return -1;
-    }
-    key_start += strlen(key_header);
-
-    char* key_end = strstr(key_start, "\r\n");
-    if (!key_end)
-    {
-        return -1;
-    }
-
     char client_key[256];
-    size_t key_len = key_end - key_start;
-    if (key_len >= sizeof(client_key) || key_len == 0)
+    if (get_header(request, "\r\nSec-WebSocket-Key:", client_key, sizeof(client_key)) != 0)
     {
         return -1;
     }
-    memcpy(client_key, key_start, key_len);
-    client_key[key_len] = '\0';
+
+    char version[16];
+    if (get_header(request, "\r\nSec-WebSocket-Version:", version, sizeof(version)) != 0 ||
+        strcmp(version, "13") != 0)
+    {
+        return -1;
+    }
 
     // Generate accept key
     char* accept_key = ws_generate_accept_key(client_key);
@@ -112,12 +147,12 @@ int ws_handle_handshake(int client_socket, const char* request, char* response, 
 
     // Create handshake response
     const int written = snprintf(response, response_size,
-                           "HTTP/1.1 101 Switching Protocols\r\n"
-                           "Upgrade: websocket\r\n"
-                           "Connection: Upgrade\r\n"
-                           "Sec-WebSocket-Accept: %s\r\n"
-                           "\r\n",
-                           accept_key);
+                                 "HTTP/1.1 101 Switching Protocols\r\n"
+                                 "Upgrade: websocket\r\n"
+                                 "Connection: Upgrade\r\n"
+                                 "Sec-WebSocket-Accept: %s\r\n"
+                                 "\r\n",
+                                 accept_key);
 
     free(accept_key);
 
@@ -135,21 +170,16 @@ int ws_handle_handshake_ssl(const SSL* ssl, const char* request, char* response,
     return ws_handle_handshake(0, request, response, response_size);
 }
 
-void ws_free_payload(uint8_t* payload)
-{
-    if (payload)
-    {
-        free(payload);
-    }
-}
-
 // Parse WebSocket frame
 int ws_parse_frame(const uint8_t* data, const size_t len, ws_frame_header_t* header, uint8_t** payload)
 {
-    // Maximum allowed WebSocket payload size (10MB)
-#define MAX_WEBSOCKET_PAYLOAD (10 * 1024 * 1024)
+    *payload = NULL;
 
     if (len < 2)
+        return 0;
+
+    // RSV1-3 must be zero (no extensions are negotiated)
+    if (data[0] & 0x70)
         return -1;
 
     header->fin = (data[0] & 0x80) >> 7;
@@ -162,14 +192,14 @@ int ws_parse_frame(const uint8_t* data, const size_t len, ws_frame_header_t* hea
     if (payload_len == 126)
     {
         if (len < 4)
-            return -1;
-        header->payload_length = (data[2] << 8) | data[3];
+            return 0;
+        header->payload_length = ((uint64_t)data[2] << 8) | data[3];
         offset = 4;
     }
     else if (payload_len == 127)
     {
         if (len < 10)
-            return -1;
+            return 0;
         header->payload_length = 0;
         for (int i = 0; i < 8; i++)
         {
@@ -182,19 +212,24 @@ int ws_parse_frame(const uint8_t* data, const size_t len, ws_frame_header_t* hea
         header->payload_length = payload_len;
     }
 
-    if (header->payload_length > MAX_WEBSOCKET_PAYLOAD) return -1;
+    if (header->payload_length > WS_MAX_FRAME_PAYLOAD)
+        return -1;
+
+    // Control frames must be unfragmented and carry at most 125 bytes
+    if ((header->opcode & 0x08) && (!header->fin || header->payload_length > 125))
+        return -1;
 
     if (header->mask)
     {
         if (len < offset + 4)
-            return -1;
+            return 0;
         memcpy(header->masking_key, data + offset, 4);
         offset += 4;
     }
 
     if (len < offset + header->payload_length)
     {
-        return -1;
+        return 0;
     }
 
     // Allocate payload buffer if there is payload data
@@ -203,7 +238,7 @@ int ws_parse_frame(const uint8_t* data, const size_t len, ws_frame_header_t* hea
         *payload = malloc(header->payload_length);
         if (!*payload)
         {
-            return -1;  // Allocation failed
+            return -1; // Allocation failed
         }
 
         if (header->mask)
@@ -219,40 +254,15 @@ int ws_parse_frame(const uint8_t* data, const size_t len, ws_frame_header_t* hea
         }
     }
 
-    return offset + header->payload_length;
+    return (int)(offset + header->payload_length);
 }
 
-// Create WebSocket frame
-int ws_create_frame(uint8_t* buffer,const size_t buffer_size,const uint8_t opcode, const uint8_t* payload, size_t payload_len)
+// Writes the frame header for an unmasked server frame; returns its length.
+static size_t ws_build_header(uint8_t* buffer, uint8_t opcode, bool fin, size_t payload_len)
 {
-    size_t header_size;
-
-    // Calculate total frame size first
-    if (payload_len < 126)
-    {
-        header_size = 2;
-    }
-    else if (payload_len < 65536)
-    {
-        header_size = 4;
-    }
-    else
-    {
-        header_size = 10;
-    }
-
-    // Check buffer size before writing anything
-    if (buffer_size < header_size + payload_len)
-    {
-        return -1;
-    }
-
     size_t offset = 0;
+    buffer[offset++] = (uint8_t)((fin ? 0x80 : 0x00) | (opcode & 0x0F));
 
-    // First byte: FIN + opcode
-    buffer[offset++] = 0x80 | (opcode & 0x0F);
-
-    // Second byte: MASK + payload length
     if (payload_len < 126)
     {
         buffer[offset++] = (uint8_t)payload_len;
@@ -268,9 +278,25 @@ int ws_create_frame(uint8_t* buffer,const size_t buffer_size,const uint8_t opcod
         buffer[offset++] = 127;
         for (int i = 7; i >= 0; i--)
         {
-            buffer[offset++] = (payload_len >> (i * 8)) & 0xFF;
+            buffer[offset++] = ((uint64_t)payload_len >> (i * 8)) & 0xFF;
         }
     }
+    return offset;
+}
+
+// Create WebSocket frame
+int ws_create_frame(uint8_t* buffer, const size_t buffer_size, const uint8_t opcode, const uint8_t* payload,
+                    size_t payload_len)
+{
+    size_t header_size = (payload_len < 126) ? 2 : (payload_len < 65536) ? 4 : 10;
+
+    // Check buffer size before writing anything
+    if (buffer_size < header_size + payload_len)
+    {
+        return -1;
+    }
+
+    size_t offset = ws_build_header(buffer, opcode, true, payload_len);
 
     // Copy payload
     if (payload && payload_len > 0)
@@ -281,100 +307,95 @@ int ws_create_frame(uint8_t* buffer,const size_t buffer_size,const uint8_t opcod
 
     return (int)offset;
 }
-int ws_send_frame_chunk(const ws_connection_t* conn,const uint8_t opcode,const uint8_t fin, const uint8_t* payload,const size_t payload_len) {
-    uint8_t buffer[65536];
-    size_t header_size;
-    size_t offset = 0;
 
-    if (payload_len < 126) {
-        header_size = 2;
-    } else if (payload_len < 65536) {
-        header_size = 4;
-    } else {
-        header_size = 10;
+// Writes the whole buffer, retrying on partial writes. Returns 0 on success.
+static int ws_write_all(const ws_connection_t* conn, const uint8_t* data, size_t len)
+{
+    while (len > 0)
+    {
+        ssize_t sent;
+        if (conn->is_ssl && conn->ssl)
+        {
+            int chunk = len > 16384 ? 16384 : (int)len;
+            sent = SSL_write(conn->ssl, data, chunk);
+            if (sent <= 0)
+                return -1;
+        }
+        else
+        {
+            sent = send(conn->socket_fd, data, len, MSG_NOSIGNAL);
+            if (sent < 0)
+            {
+                if (errno == EINTR)
+                    continue;
+                return -1;
+            }
+            if (sent == 0)
+                return -1;
+        }
+        data += sent;
+        len -= (size_t)sent;
+    }
+    return 0;
+}
+
+int ws_send_frame_ex(const ws_connection_t* conn, const uint8_t opcode, bool fin, const uint8_t* payload,
+                     const size_t payload_len)
+{
+    uint8_t header[10];
+    size_t header_len = ws_build_header(header, opcode, fin, payload_len);
+
+    if (!payload || payload_len == 0)
+        return ws_write_all(conn, header, header_len);
+
+    // Send header and payload together so small frames leave in one segment
+    if (conn->is_ssl && conn->ssl)
+    {
+        if (header_len + payload_len <= 16384)
+        {
+            uint8_t frame[16384];
+            memcpy(frame, header, header_len);
+            memcpy(frame + header_len, payload, payload_len);
+            return ws_write_all(conn, frame, header_len + payload_len);
+        }
+        if (ws_write_all(conn, header, header_len) != 0)
+            return -1;
+        return ws_write_all(conn, payload, payload_len);
     }
 
-    if (header_size + payload_len >sizeof(buffer)) return -1;
-
-    buffer[offset++] = (fin ? 0x80 : 0x00) | (opcode & 0x0F);
-
-    if (payload_len < 126) {
-        buffer[offset++] = (uint8_t)payload_len;
-    } else if (payload_len < 65536) {
-        buffer[offset++] = 126;
-        buffer[offset++] = (payload_len >> 8) & 0xFF;
-        buffer[offset++] = payload_len & 0xFF;
-    } else {
-        buffer[offset++] = 127;
-        for (int i = 7; i >= 0; i--) {
-            buffer[offset++] = (payload_len >> (i * 8)) & 0xFF;
+    struct iovec iov[2] = {{header, header_len}, {(void*)payload, payload_len}};
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+    int idx = 0;
+    while (idx < 2)
+    {
+        ssize_t n = sendmsg(conn->socket_fd, &msg, MSG_NOSIGNAL);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        size_t done = (size_t)n;
+        while (idx < 2 && done >= iov[idx].iov_len)
+        {
+            done -= iov[idx].iov_len;
+            idx++;
+        }
+        if (idx < 2)
+        {
+            iov[idx].iov_base = (uint8_t*)iov[idx].iov_base + done;
+            iov[idx].iov_len -= done;
+            msg.msg_iov = iov + idx;
+            msg.msg_iovlen = (size_t)(2 - idx);
         }
     }
-
-    if (payload && payload_len > 0) {
-        memcpy(buffer + offset, payload, payload_len);
-        offset += payload_len;
-    }
-
-    ssize_t sent;
-    if (conn->is_ssl && conn->ssl) {
-        sent = SSL_write(conn->ssl, buffer, offset);
-    } else {
-        sent = write(conn->socket_fd, buffer, offset);
-    }
-
-    return (sent > 0) ? sent : -1;
+    return 0;
 }
 
-int ws_send_frame_fragmented(const ws_connection_t* conn,const uint8_t opcode, const uint8_t* payload,const size_t payload_len) {
-    size_t offset = 0;
-
-    while (offset < payload_len) {
-        const size_t CHUNK_SIZE = 65526;
-        const size_t chunk = (payload_len - offset > CHUNK_SIZE) ? CHUNK_SIZE : (payload_len - offset);
-        const uint8_t frame_opcode = (offset == 0) ? opcode : WS_OPCODE_CONTINUATION;
-        const uint8_t fin = (offset + chunk >= payload_len) ? 0x80 : 0x00;
-
-        const int result = ws_send_frame_chunk(conn, frame_opcode, fin, payload + offset, chunk);
-
-        if (result < 0) return result;
-        offset += chunk;
-    }
-    return offset;
-}
 // Send WebSocket frame
 int ws_send_frame(const ws_connection_t* conn, const uint8_t opcode, const uint8_t* payload, const size_t payload_len)
 {
-    // Allocate buffer with enough space for header (max 10 bytes) + payload
-    // Check for integer overflow
-    if (payload_len > SIZE_MAX - 10)
-    {
-        return -1;
-    }
-
-    uint8_t buffer[65536];
-
-    // Limit payload to avoid overflow (65536 - 10 bytes for max header)
-
-    //TODO: Logging errors
-    size_t safe_payload_len = payload_len;
-    if (safe_payload_len > 65526)
-    {
-        safe_payload_len = 65526;
-    }
-
-    const int frame_len = ws_create_frame(buffer, sizeof(buffer), opcode, payload, safe_payload_len);
-
-    if (frame_len < 0)
-    {
-        return -1;
-    }
-
-    if (conn->is_ssl && conn->ssl)
-    {
-        return SSL_write(conn->ssl, buffer, frame_len);
-    }
-    return write(conn->socket_fd, buffer, frame_len);
+    return ws_send_frame_ex(conn, opcode, true, payload, payload_len);
 }
 
 // Send text message
@@ -389,23 +410,18 @@ int ws_send_pong(ws_connection_t* conn, const uint8_t* payload, size_t payload_l
     return ws_send_frame(conn, WS_OPCODE_PONG, payload, payload_len);
 }
 
-// Close WebSocket connection
-void ws_close_connection(ws_connection_t* conn, const uint16_t status_code)
+int ws_send_ping(ws_connection_t* conn)
+{
+    return ws_send_frame(conn, WS_OPCODE_PING, NULL, 0);
+}
+
+int ws_send_close(const ws_connection_t* conn, const uint16_t status_code)
 {
     uint8_t close_payload[2];
     close_payload[0] = (status_code >> 8) & 0xFF;
     close_payload[1] = status_code & 0xFF;
 
-    ws_send_frame(conn, WS_OPCODE_CLOSE, close_payload, 2);
-
-    if (conn->is_ssl && conn->ssl)
-    {
-        SSL_shutdown(conn->ssl);
-        SSL_free(conn->ssl);
-        conn->ssl = NULL;  // Prevent double-free
-    }
-    close(conn->socket_fd);
-    conn->socket_fd = -1;  // Mark as closed
+    return ws_send_frame(conn, WS_OPCODE_CLOSE, close_payload, 2);
 }
 
 // Validate UTF-8 encoding
@@ -422,18 +438,28 @@ bool ws_is_valid_utf8(const uint8_t* data, const size_t len)
         {
             if (i + 1 >= len || (data[i + 1] & 0xC0) != 0x80)
                 return false;
+            if (data[i] < 0xC2) // Overlong encoding
+                return false;
             i += 2;
         }
         else if ((data[i] & 0xF0) == 0xE0)
         {
             if (i + 2 >= len || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80)
                 return false;
+            if (data[i] == 0xE0 && data[i + 1] < 0xA0) // Overlong
+                return false;
+            if (data[i] == 0xED && data[i + 1] >= 0xA0) // UTF-16 surrogates
+                return false;
             i += 3;
         }
         else if ((data[i] & 0xF8) == 0xF0)
         {
-            if (i + 3 >= len || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80 || (data[i + 3] & 0xC0) !=
-                0x80)
+            if (i + 3 >= len || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80 ||
+                (data[i + 3] & 0xC0) != 0x80)
+                return false;
+            if (data[i] == 0xF0 && data[i + 1] < 0x90) // Overlong
+                return false;
+            if (data[i] > 0xF4 || (data[i] == 0xF4 && data[i + 1] >= 0x90)) // > U+10FFFF
                 return false;
             i += 4;
         }

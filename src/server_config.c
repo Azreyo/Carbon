@@ -4,9 +4,10 @@
 void init_config(ServerConfig* config)
 {
     config->port = 8080;
+    config->https_port = 443;
     config->use_https = false;
     strcpy(config->log_file, "log/server.log");
-    config->max_threads = 4;
+    config->max_threads = 0; // auto
     config->running = true;
     config->automatic_startup = false;
     config->log_mode = LOG_MODE_CLASSIC; // Default to classic logging

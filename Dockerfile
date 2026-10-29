@@ -62,10 +62,11 @@ USER carbon
 
 ENV SERVER_NAME=0.0.0.0 \
     PORT=8080 \
+    HTTPS_PORT=8443 \
     USE_HTTPS=false \
     ENABLE_HTTP2=false \
     ENABLE_WEBSOCKET=false \
-    MAX_THREADS=4 \
+    MAX_THREADS=0 \
     MAX_CONNECTIONS=1024 \
     LOG_MODE=classic
 

@@ -15,9 +15,10 @@ typedef enum
 typedef struct
 {
     int port;
+    int https_port;
     bool use_https;
     char log_file[256];
-    int max_threads;
+    int max_threads; // 0 = pick automatically from the CPU count
     bool running;
     bool automatic_startup;
     char server_name[256];

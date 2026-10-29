@@ -1,0 +1,145 @@
+#!/bin/sh
+# HTTPS / HTTP/2 / WSS smoke tests. Generates a throwaway self-signed
+# certificate, starts ./server with TLS on scratch ports and exercises it with
+# curl and python. Usage: tests/tls_test.sh
+set -eu
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HTTP_PORT="${CARBON_TEST_PORT:-18080}"
+HTTPS_PORT="${CARBON_TEST_HTTPS_PORT:-18443}"
+RUN_DIR="$(mktemp -d)"
+SERVER_PID=""
+trap '[ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null; [ -n "$SERVER_PID" ] && wait "$SERVER_PID" 2>/dev/null; rm -rf "$RUN_DIR"' EXIT
+
+mkdir -p "$RUN_DIR/log" "$RUN_DIR/www" "$RUN_DIR/ssl"
+cp "$ROOT"/www/* "$RUN_DIR/www/"
+head -c 3000000 /dev/urandom > "$RUN_DIR/www/large.bin"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$RUN_DIR/ssl/key.pem" -out "$RUN_DIR/ssl/cert.pem" \
+    -subj /CN=localhost -days 1 >/dev/null 2>&1
+
+cat > "$RUN_DIR/server.conf" <<EOF
+running = true
+port = $HTTP_PORT
+https_port = $HTTPS_PORT
+use_https = true
+enable_http2 = true
+enable_websocket = true
+server_name = 127.0.0.1
+max_threads = 4
+log_file = log/server.log
+log_mode = classic
+www_path = www
+ssl_cert_path = ssl/cert.pem
+ssl_key_path = ssl/key.pem
+EOF
+
+cd "$RUN_DIR"
+"$ROOT/server" server.conf > server.out 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 50); do
+    if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $HTTPS_PORT), timeout=1).close()" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+
+status=0
+check() {
+    name="$1"; expected="$2"; actual="$3"
+    if [ "$expected" = "$actual" ]; then
+        echo "[PASS] $name"
+    else
+        echo "[FAIL] $name -- expected '$expected', got '$actual'"
+        status=1
+    fi
+}
+
+BASE="https://127.0.0.1:$HTTPS_PORT"
+C="curl -sk --max-time 20"
+
+check "HTTP/2 GET" "200 2" "$($C --http2 -o /dev/null -w '%{http_code} %{http_version}' $BASE/index.html)"
+check "HTTP/2 body matches file" "$(md5sum < www/index.html)" "$($C --http2 $BASE/index.html | md5sum)"
+check "HTTP/2 3MB body matches" "$(md5sum < www/large.bin)" "$($C --http2 $BASE/large.bin | md5sum)"
+check "HTTP/2 HEAD" "200 0" "$($C --http2 -I -o /dev/null -w '%{http_code} %{size_download}' $BASE/index.html)"
+check "HTTP/2 404" "404" "$($C --http2 -o /dev/null -w '%{http_code}' $BASE/missing.html)"
+check "HTTP/2 traversal blocked" "403" "$($C --http2 -o /dev/null -w '%{http_code}' --path-as-is $BASE/../server.conf)"
+check "HTTP/2 query string ignored" "200" "$($C --http2 -o /dev/null -w '%{http_code}' "$BASE/index.html?x=1")"
+check "HTTP/2 POST rejected" "405" "$($C --http2 -o /dev/null -w '%{http_code}' -d abc $BASE/index.html)"
+check "HTTP/2 reuses connection" "1 0" "$($C --http2 -o /dev/null -o /dev/null -w '%{num_connects} ' $BASE/index.html $BASE/index.html | sed 's/ $//')"
+
+check "HTTP/1.1 over TLS" "200 1.1" "$($C --http1.1 -o /dev/null -w '%{http_code} %{http_version}' $BASE/index.html)"
+check "HTTP/1.1 TLS keep-alive reuse" "1 0" "$($C --http1.1 -o /dev/null -o /dev/null -w '%{num_connects} ' $BASE/index.html $BASE/index.html | sed 's/ $//')"
+check "HTTP/1.1 TLS gzip" "gzip" "$($C --http1.1 -H 'Accept-Encoding: gzip' -o /dev/null -w '%{content_type}\n' -D - $BASE/index.html | grep -i '^content-encoding' | tr -d '\r' | awk '{print $2}')"
+check "HTTP/1.1 TLS 3MB body" "$(md5sum < www/large.bin)" "$($C --http1.1 $BASE/large.bin | md5sum)"
+
+check "plain HTTP redirects to HTTPS" "301 https://127.0.0.1:$HTTPS_PORT/index.html" \
+    "$(curl -s --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$HTTP_PORT/index.html?x=1")"
+
+# Idle TCP connections to the TLS port (no ClientHello) must not block the pool
+python3 - "$HTTPS_PORT" <<'EOF' &
+import socket, sys, time
+port = int(sys.argv[1])
+socks = [socket.create_connection(("127.0.0.1", port)) for _ in range(20)]
+time.sleep(25)
+EOF
+IDLE_PID=$!
+sleep 0.5
+check "served while 20 idle TLS connections are open" "200" "$($C --max-time 25 --http2 -o /dev/null -w '%{http_code}' $BASE/index.html)"
+kill $IDLE_PID 2>/dev/null || true
+
+# Secure WebSocket echo
+WSS_RESULT="$(python3 - "$HTTPS_PORT" <<'EOF'
+import socket, ssl, os, base64, sys
+port = int(sys.argv[1])
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.set_alpn_protocols(["http/1.1"])
+s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5))
+key = base64.b64encode(os.urandom(16)).decode()
+s.sendall(f"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+head = b""
+while b"\r\n\r\n" not in head:
+    head += s.recv(4096)
+if not head.startswith(b"HTTP/1.1 101"):
+    print("no-101"); sys.exit()
+msg = b"x" * 60000  # needs the 16-bit length form and spans several TLS records
+mask = os.urandom(4)
+frame = bytes([0x82, 0x80 | 126]) + len(msg).to_bytes(2, "big") + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(msg))
+s.sendall(frame)
+reply = b""
+while len(reply) < 4 + len(msg):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    reply += chunk
+print("ok" if reply[:4] == bytes([0x82, 126]) + len(msg).to_bytes(2, "big") and reply[4:] == msg else f"bad {len(reply)}")
+EOF
+)"
+check "WSS 60KB binary echo" "ok" "$WSS_RESULT"
+
+if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[FAIL] server died during TLS tests"
+    tail -20 server.out
+    status=1
+fi
+
+kill -TERM "$SERVER_PID"
+for _ in $(seq 1 100); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "[FAIL] server did not exit within 10s of SIGTERM"
+    kill -KILL "$SERVER_PID"
+    status=1
+else
+    echo "[PASS] server exits cleanly on SIGTERM"
+fi
+SERVER_PID=""
+
+if grep -q 'ERROR: AddressSanitizer\|runtime error' server.out; then
+    echo "[FAIL] sanitizer reported errors:"
+    grep -A5 'ERROR: AddressSanitizer\|runtime error' server.out | head -40
+    status=1
+fi
+
+exit $status

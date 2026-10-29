@@ -3,18 +3,19 @@
 
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <time.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
-#include <openssl/ssl.h>
 #include <pthread.h>
 
 #define WORKER_QUEUE_SIZE 2048
 
-// Connection pool structures
+// Connection task queue (listeners push accepted sockets, workers pop them)
 typedef struct connection_task_t
 {
     int socket_fd;
-    SSL* ssl;
+    uint32_t client_ip; // IPv4 address in network byte order
     bool is_https;
     struct connection_task_t* next;
 } connection_task_t;
@@ -26,56 +27,44 @@ typedef struct
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     int count;
+    bool shutting_down;
 } task_queue_t;
 
-// Memory-mapped file cache
+void init_task_queue(task_queue_t* queue);
+// Returns false (and does not take ownership of the socket) when the queue is full.
+bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https);
+// Blocks until a task is available; returns NULL once the queue is shutting down.
+connection_task_t* dequeue_task(task_queue_t* queue);
+// Wakes every blocked dequeue_task() caller and makes them return NULL.
+void shutdown_task_queue(task_queue_t* queue);
+void destroy_task_queue(task_queue_t* queue);
+
+// Memory-mapped file cache. Entries are validated against the file's current
+// size and mtime on every lookup, so a changed file is never served stale.
 typedef struct
 {
     char* path;
     void* mmap_data;
     size_t size;
+    time_t mtime;
     void* compressed_data;
     size_t compressed_size;
     time_t last_access;
-    char* mime_type;
+    char mime_type[96];
     int ref_count;
 } mmap_cache_entry_t;
 
-// Response buffer pool
-typedef struct buffer_pool_t
-{
-    char* buffer;
-    size_t size;
-    bool in_use;
-    struct buffer_pool_t* next;
-} buffer_pool_t;
-
-// Function declarations
-void init_task_queue(task_queue_t* queue);
-void enqueue_task(task_queue_t* queue, int socket_fd, SSL* ssl, bool is_https);
-connection_task_t* dequeue_task(task_queue_t* queue);
-void destroy_task_queue(task_queue_t* queue);
-
 void init_mmap_cache(void);
-mmap_cache_entry_t* get_cached_file(const char* path);
-void cache_file_mmap(const char* path, size_t size, const char* mime_type);
-void release_cached_file(mmap_cache_entry_t* entry);
+// Looks up (or maps and inserts) the file behind fd. Returns an entry with a
+// reference held, or NULL if the file is not cacheable or the cache is busy.
+mmap_cache_entry_t* cache_acquire(const char* path, int fd, const struct stat* st, const char* mime_type);
+void cache_release(mmap_cache_entry_t* entry);
+// Returns 1 and fills data/len if a gzip body is cached for the entry.
+int cache_get_compressed(mmap_cache_entry_t* entry, const void** data, size_t* len);
+// Stores a gzip body for the entry. Takes ownership of data (frees it if another
+// thread stored one first) and returns the pointer that is now cached, updating
+// *len to its size.
+const void* cache_set_compressed(mmap_cache_entry_t* entry, void* data, size_t* len);
 void cleanup_mmap_cache(void);
-
-void init_buffer_pool(void);
-char* get_buffer_from_pool(size_t min_size);
-void return_buffer_to_pool(char* buffer);
-void cleanup_buffer_pool(void);
-
-// Pre-allocated response headers
-extern const char* response_200_header;
-extern const char* response_404_header;
-extern const char* response_403_header;
-extern const char* response_429_header;
-extern const char* response_500_header;
-extern const char* response_503_header;
-
-// MIME type cache
-const char* get_mime_from_cache(const char* ext);
 
 #endif

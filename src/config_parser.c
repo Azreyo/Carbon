@@ -20,6 +20,7 @@ typedef enum
     CONFIG_ENABLE_WEBSOCKET,
     CONFIG_WWW_PATH,
     CONFIG_MAX_CONNECTIONS,
+    CONFIG_HTTPS_PORT,
     CONFIG_SSL_CERT_PATH,
     CONFIG_SSL_KEY_PATH,
     CONFIG_UNKNOWN
@@ -92,6 +93,7 @@ static ConfigKey get_config_key(const char* key)
         {"enable_websocket", CONFIG_ENABLE_WEBSOCKET},
         {"www_path", CONFIG_WWW_PATH},
         {"max_connections", CONFIG_MAX_CONNECTIONS},
+        {"https_port", CONFIG_HTTPS_PORT},
         {"ssl_cert_path", CONFIG_SSL_CERT_PATH},
         {"ssl_key_path", CONFIG_SSL_KEY_PATH},
         {NULL, CONFIG_UNKNOWN}
@@ -238,16 +240,7 @@ int load_config(const char* filename, ServerConfig* config)
 
         case CONFIG_ENABLE_HTTP2:
             config->enable_http2 = parse_bool(value);
-            if (!config->use_https && config->enable_http2)
-            {
-                printf("Error: Cannot load HTTP/2 while HTTPS is not enabled!\n");
-                exit(EXIT_FAILURE);
-            }
-            else
-            {
-                printf("load_config: enable_http2 = %d\n", config->enable_http2);
-            }
-
+            printf("load_config: enable_http2 = %d\n", config->enable_http2);
             break;
         case CONFIG_ENABLE_WEBSOCKET:
             config->enable_websocket = parse_bool(value);
@@ -261,26 +254,24 @@ int load_config(const char* filename, ServerConfig* config)
             break;
 
         case CONFIG_MAX_CONNECTIONS:
-            config->max_connections = strcoll(value, value);
-            printf("load_config: max_connections: = %d\n", config->max_connections);
+            config->max_connections = (int)strtol(value, NULL, 10);
+            printf("load_config: max_connections = %d\n", config->max_connections);
+            break;
 
+        case CONFIG_HTTPS_PORT:
+            config->https_port = (int)strtol(value, NULL, 10);
+            printf("load_config: https_port = %d\n", config->https_port);
             break;
 
         case CONFIG_SSL_CERT_PATH:
-            if (config->use_https)
-            {
-                strncpy(config->ssl_cert_path, value, sizeof(config->ssl_cert_path) - 1);
-                config->ssl_cert_path[sizeof(config->ssl_cert_path) - 1] = '\0';
-                printf("load_config: ssl_cert_path = %s\n", config->ssl_cert_path);
-            }
+            strncpy(config->ssl_cert_path, value, sizeof(config->ssl_cert_path) - 1);
+            config->ssl_cert_path[sizeof(config->ssl_cert_path) - 1] = '\0';
+            printf("load_config: ssl_cert_path = %s\n", config->ssl_cert_path);
             break;
         case CONFIG_SSL_KEY_PATH:
-            if (config->use_https)
-            {
-                strncpy(config->ssl_key_path, value, sizeof(config->ssl_key_path) - 1);
-                config->ssl_key_path[sizeof(config->ssl_key_path) - 1] = '\0';
-                printf("load_config: ssl_key_path = %s\n", config->ssl_key_path);
-            }
+            strncpy(config->ssl_key_path, value, sizeof(config->ssl_key_path) - 1);
+            config->ssl_key_path[sizeof(config->ssl_key_path) - 1] = '\0';
+            printf("load_config: ssl_key_path = %s\n", config->ssl_key_path);
             break;
         case CONFIG_UNKNOWN:
         default:
@@ -289,5 +280,12 @@ int load_config(const char* filename, ServerConfig* config)
         }
     }
     fclose(fp);
+
+    // Cross-option validation, independent of the order keys appear in the file
+    if (config->enable_http2 && !config->use_https)
+    {
+        fprintf(stderr, "Error: enable_http2 requires use_https = true\n");
+        exit(EXIT_FAILURE);
+    }
     return 0;
 }

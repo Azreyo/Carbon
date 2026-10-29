@@ -222,15 +222,15 @@ enable_websocket = false
 server_name = Your_domain/IP
 
 # ---Performance configuration---
-# Maximum number of worker threads
-max_threads = 4
+# Number of worker threads (0 = automatic: 2 per CPU core, max 64)
+max_threads = 0
 max_connections = 1024
 
 # ---Path configuration---
 # Log file location
 log_file = log/server.log
-# Enable verbose logging
-verbose = true
+# Log mode: off, classic, debug, advanced
+log_mode = classic
 # Path to www directory
 www_path = www
 # Path to public ssl certificate
@@ -241,15 +241,16 @@ ssl_key_path = ssl/key/key.key
 
 **Configuration Options:**
 - `running`: Server running state (default: true)
-- `port`: HTTP/HTTPS port (default: 8080)
+- `port`: HTTP port (default: 8080)
+- `https_port`: HTTPS port (default: 443; use a port >= 1024 to run unprivileged)
 - `use_https`: Enable HTTPS - accepts: true/false, yes/no, on/off, 1/0 (requires SSL certificates)
 - `enable_http2`: Enable HTTP/2 support (requires HTTPS and ALPN, default: false)
 - `enable_websocket`: Enable WebSocket support (default: false)
 - `server_name`: Your domain or IP address
-- `max_threads`: Number of worker threads (default: 4)
+- `max_threads`: Number of worker threads (default: 0 = 2 per CPU core, max 64). Each connection occupies a worker while it is open
 - `max_connections`: Maximum concurrent connections (default: 1024)
 - `log_file`: Path to log file (default: log/server.log)
-- `verbose`: Enable detailed logging - accepts: true/false, yes/no, on/off, 1/0
+- `log_mode`: `off`, `classic`, `debug` or `advanced` (the legacy `verbose` boolean is still accepted)
 - `www_path`: Path to web root directory (default: www)
 - `ssl_cert_path`: Path to SSL certificate file (default: ssl/cert/cert.pem)
 - `ssl_key_path`: Path to SSL private key file (default: ssl/key/key.key)

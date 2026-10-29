@@ -46,13 +46,14 @@ running = true
 
 # Network configuration
 port = ${PORT:-8080}
+https_port = ${HTTPS_PORT:-8443}
 use_https = ${USE_HTTPS}
 enable_http2 = ${ENABLE_HTTP2}
 enable_websocket = ${ENABLE_WEBSOCKET}
 server_name = ${SERVER_NAME:-0.0.0.0}
 
 # Performance configuration
-max_threads = ${MAX_THREADS:-4}
+max_threads = ${MAX_THREADS:-0}
 max_connections = ${MAX_CONNECTIONS:-1024}
 
 # Logging configuration

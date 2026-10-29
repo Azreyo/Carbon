@@ -32,7 +32,7 @@ OBJS = $(patsubst src/%.c,$(DEST)%.o,$(SRCS))
 TARGET = server
 
 # Header files
-HEADERS = src/server_config.h src/websocket.h src/http2.h src/performance.h src/logging.h
+HEADERS = src/server_config.h src/websocket.h src/http2.h src/performance.h src/logging.h src/http_common.h
 
 # Include directories - add common paths where libmagic headers might be
 INCLUDES = $(PKG_CFLAGS) -I/usr/include -I/usr/local/include
@@ -100,4 +100,17 @@ pgo-generate: clean all
 pgo-use: CFLAGS += -fprofile-use -fprofile-correction
 pgo-use: clean all
 
-.PHONY: all clean install-deps debug release
+# Black-box smoke tests against a server started on a scratch port
+test: all
+	@tests/run_tests.sh
+
+# HTTPS / HTTP/2 / WSS tests (needs openssl and curl with HTTP/2 support)
+test-tls: all
+	@tests/tls_test.sh
+
+# Sanitizer build: catches memory errors and UB while running the tests
+asan: CFLAGS = -Wall -Wextra -Werror -g -O1 -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer
+asan: LDFLAGS = -pthread -fsanitize=address,undefined
+asan: clean all
+
+.PHONY: all clean install-deps debug release test test-tls asan

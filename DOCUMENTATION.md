@@ -274,7 +274,7 @@ Carbon uses a Linux-style configuration file (`server.conf`) with `key = value` 
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `max_threads` | integer | 4 | Number of worker threads |
+| `max_threads` | integer | 0 | Number of worker threads (0 = 2 per CPU core, max 64) |
 | `max_connections` | integer | 1024 | Maximum concurrent connections |
 
 #### Path Settings
@@ -290,7 +290,8 @@ Carbon uses a Linux-style configuration file (`server.conf`) with `key = value` 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `log_file` | string | log/server.log | Path to log file |
-| `verbose` | boolean | false | Enable verbose logging |
+| `log_mode` | string | classic | `off`, `classic`, `debug` or `advanced` |
+| `verbose` | boolean | - | Legacy alias: true = classic, false = off |
 | `running` | boolean | true | Server running state |
 
 ### Boolean Value Formats
@@ -323,15 +324,15 @@ enable_websocket = false
 server_name = Your_domain/IP
 
 # ---Performance configuration---
-# Maximum number of worker threads
-max_threads = 4
+# Number of worker threads (0 = automatic: 2 per CPU core, max 64)
+max_threads = 0
 max_connections = 1024
 
 # ---Path configuration---
 # Log file location
 log_file = log/server.log
-# Enable verbose logging
-verbose = true
+# Log mode: off, classic, debug, advanced
+log_mode = classic
 # Path to www directory
 www_path = www
 # Path to public SSL certificate
@@ -381,25 +382,27 @@ Parse boolean value from configuration.
 
 ### HTTP/2 API
 
-#### `http2_session_init(http2_session_t *session, int socket_fd, SSL *ssl)`
+#### `http2_session_init(http2_session_t *session, int socket_fd, SSL *ssl, uint32_t client_ip)`
 
 Initialize HTTP/2 session.
 
 **Parameters:**
 - `session`: Pointer to http2_session_t structure
-- `socket_fd`: Socket file descriptor
+- `socket_fd`: Socket file descriptor (must be non-blocking)
 - `ssl`: SSL connection (or NULL for plain HTTP)
+- `client_ip`: IPv4 address of the peer (network byte order), used for rate limiting
 
 **Returns:** 0 on success, -1 on error
 
-#### `http2_handle_connection(http2_session_t *session)`
+#### `http2_handle_connection(http2_session_t *session, volatile sig_atomic_t *running)`
 
-Handle HTTP/2 connection event loop.
+Runs the HTTP/2 connection to completion: polls the socket, serves requests and
+returns when the peer closes, an error occurs, the 30s idle timeout expires
+(after a GOAWAY) or `*running` becomes 0.
 
 **Parameters:**
 - `session`: Pointer to initialized http2_session_t
-
-**Returns:** 0 on completion, -1 on error
+- `running`: Flag cleared on shutdown
 
 #### `http2_session_cleanup(http2_session_t *session)`
 
@@ -421,20 +424,23 @@ Handle WebSocket upgrade handshake.
 
 **Returns:** 0 on success, -1 on error
 
-#### `ws_parse_frame(const uint8_t *data, size_t len, ws_frame_t *frame)`
+#### `ws_parse_frame(const uint8_t *data, size_t len, ws_frame_header_t *header, uint8_t **payload)`
 
-Parse WebSocket frame from raw data.
+Parse one WebSocket frame from buffered data.
 
 **Parameters:**
 - `data`: Raw frame data
 - `len`: Length of data
-- `frame`: Pointer to ws_frame_t structure to populate
+- `header`: Pointer to ws_frame_header_t structure to populate
+- `payload`: Receives a malloc'd, unmasked copy of the payload (NULL when empty); the caller frees it
 
-**Returns:** Number of bytes parsed, -1 on error
+**Returns:** Number of bytes consumed, 0 if the frame is incomplete (read more data), -1 if malformed
 
 #### `ws_send_frame(ws_connection_t *conn, uint8_t opcode, const uint8_t *payload, size_t payload_len)`
 
-Send WebSocket frame to client.
+Send a complete WebSocket frame of any size to the client (handles partial writes).
+`ws_send_frame_ex` additionally takes a `fin` flag for fragmented messages;
+`ws_send_ping`, `ws_send_pong` and `ws_send_close` are convenience wrappers.
 
 **Parameters:**
 - `conn`: WebSocket connection context
@@ -442,7 +448,7 @@ Send WebSocket frame to client.
 - `payload`: Frame payload data
 - `payload_len`: Length of payload
 
-**Returns:** Number of bytes sent, -1 on error
+**Returns:** 0 on success, -1 on error
 
 **Opcodes:**
 - `WS_OPCODE_CONTINUATION` (0x0): Continuation frame

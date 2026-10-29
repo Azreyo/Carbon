@@ -38,6 +38,10 @@ static LogConfig g_log_config = {
 };
 
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Log file kept open between writes; rotation is driven by the byte counter
+static FILE* g_log_fp = NULL;
+static size_t g_log_bytes = 0;
 static bool g_log_initialized = false;
 
 // Performance tracking
@@ -151,15 +155,33 @@ LogLevel log_level_from_string(const char* str)
     return LOG_LEVEL_INFO;
 }
 
-// Rotate log files
-static void rotate_logs(void)
+// Must be called with g_log_mutex held
+static void open_log_file(void)
 {
-    struct stat st;
-    if (stat(g_log_config.log_file, &st) != 0)
+    if (g_log_fp || !g_log_config.file_output || !g_log_config.log_file[0])
         return;
 
-    if (st.st_size < (off_t)g_log_config.max_file_size)
+    g_log_fp = fopen(g_log_config.log_file, "a");
+    if (!g_log_fp)
         return;
+    setvbuf(g_log_fp, NULL, _IOLBF, 8192);
+
+    struct stat st;
+    g_log_bytes = (fstat(fileno(g_log_fp), &st) == 0) ? (size_t)st.st_size : 0;
+}
+
+// Rotate log files. Must be called with g_log_mutex held.
+static void rotate_logs(void)
+{
+    if (g_log_bytes < g_log_config.max_file_size)
+        return;
+
+    if (g_log_fp)
+    {
+        fclose(g_log_fp);
+        g_log_fp = NULL;
+    }
+    g_log_bytes = 0;
 
     // Rotate existing backup files
     char old_path[512], new_path[512];
@@ -217,7 +239,12 @@ void log_init(const LogConfig* config)
     }
 
     ensure_log_directory();
+    open_log_file();
     g_log_initialized = true;
+
+    // Console output is normally a terminal or a pipe; line buffering keeps
+    // it readable without a flush per message.
+    setvbuf(stdout, NULL, _IOLBF, 8192);
 
     pthread_mutex_unlock(&g_log_mutex);
 
@@ -229,6 +256,11 @@ void log_init(const LogConfig* config)
 void log_cleanup(void)
 {
     pthread_mutex_lock(&g_log_mutex);
+    if (g_log_fp)
+    {
+        fclose(g_log_fp);
+        g_log_fp = NULL;
+    }
     g_log_initialized = false;
     pthread_mutex_unlock(&g_log_mutex);
 }
@@ -348,20 +380,20 @@ void log_write(const LogLevel level, const LogCategory category, const char* fil
         {
             fputs(log_entry, stdout);
         }
-        fflush(stdout);
     }
 
     // Write to file
     if (g_log_config.file_output && g_log_config.log_file[0])
     {
         rotate_logs();
-
-        FILE* fp = fopen(g_log_config.log_file, "a");
-        if (fp)
+        open_log_file();
+        if (g_log_fp)
         {
-            fputs(log_entry, fp);
-            fflush(fp);
-            fclose(fp);
+            size_t entry_len = strlen(log_entry);
+            fputs(log_entry, g_log_fp);
+            g_log_bytes += entry_len;
+            if (level <= LOG_LEVEL_WARN)
+                fflush(g_log_fp);
         }
     }
 

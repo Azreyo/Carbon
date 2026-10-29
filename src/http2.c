@@ -1,17 +1,22 @@
 #include "http2.h"
-#include "server_config.h"
+#include "http_common.h"
+#include "logging.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <errno.h>
 
-extern ServerConfig config;
+#define HTTP2_IDLE_TIMEOUT_SEC 30
+#define HTTP2_POLL_INTERVAL_MS 500
 
-extern char* get_mime_type(const char* filepath);
-extern char* sanitize_url(const char* url);
+#define NV(name, value, value_len) \
+    {(uint8_t*)(name), (uint8_t*)(value), sizeof(name) - 1, (value_len), NGHTTP2_NV_FLAG_NONE}
+#define NV_LIT(name, value) NV(name, value, sizeof(value) - 1)
 
 // ALPN callback - select HTTP/2 protocol
 int alpn_select_proto_cb(SSL* ssl, const unsigned char** out,
@@ -21,14 +26,8 @@ int alpn_select_proto_cb(SSL* ssl, const unsigned char** out,
     (void)ssl;
     (void)arg;
 
-    int ret = nghttp2_select_next_protocol((unsigned char**)out, outlen,
-                                           in, inlen);
-
-    if (ret == 1)
-        return SSL_TLSEXT_ERR_OK; // HTTP/2 selected
-    else if (ret == 0)
-        return SSL_TLSEXT_ERR_OK; // HTTP/1.1 selected
-
+    // Falls back to HTTP/1.1 when the client does not offer h2
+    nghttp2_select_next_protocol((unsigned char**)out, outlen, in, inlen);
     return SSL_TLSEXT_ERR_OK;
 }
 
@@ -74,10 +73,10 @@ static ssize_t send_callback(nghttp2_session* session, const uint8_t* data,
     if (h2_session->ssl)
     {
         rv = SSL_write(h2_session->ssl, data, (int)length);
-        if (rv < 0)
+        if (rv <= 0)
         {
-            int ssl_error = SSL_get_error(h2_session->ssl, rv);
-            if (ssl_error == SSL_ERROR_WANT_WRITE)
+            int ssl_error = SSL_get_error(h2_session->ssl, (int)rv);
+            if (ssl_error == SSL_ERROR_WANT_WRITE || ssl_error == SSL_ERROR_WANT_READ)
             {
                 return NGHTTP2_ERR_WOULDBLOCK;
             }
@@ -115,8 +114,8 @@ static ssize_t recv_callback(nghttp2_session* session, uint8_t* buf,
         rv = SSL_read(h2_session->ssl, buf, (int)length);
         if (rv < 0)
         {
-            int ssl_error = SSL_get_error(h2_session->ssl, rv);
-            if (ssl_error == SSL_ERROR_WANT_READ)
+            int ssl_error = SSL_get_error(h2_session->ssl, (int)rv);
+            if (ssl_error == SSL_ERROR_WANT_READ || ssl_error == SSL_ERROR_WANT_WRITE)
             {
                 return NGHTTP2_ERR_WOULDBLOCK;
             }
@@ -147,156 +146,145 @@ static ssize_t recv_callback(nghttp2_session* session, uint8_t* buf,
     return rv;
 }
 
+// Sends a headers-only error response for a stream
+static void submit_error(nghttp2_session* session, int32_t stream_id, int status)
+{
+    char status_str[4];
+    snprintf(status_str, sizeof(status_str), "%d", status);
+
+    nghttp2_nv hdrs[] = {
+        NV(":status", status_str, 3),
+        NV_LIT("content-type", "text/plain"),
+        NV_LIT("content-length", "0"),
+        NV_LIT("x-content-type-options", "nosniff"),
+    };
+    if (status == 405)
+    {
+        nghttp2_nv hdrs405[] = {
+            NV(":status", status_str, 3),
+            NV_LIT("content-length", "0"),
+            NV_LIT("allow", "GET, HEAD"),
+        };
+        nghttp2_submit_response(session, stream_id, hdrs405, sizeof(hdrs405) / sizeof(hdrs405[0]), NULL);
+        return;
+    }
+    nghttp2_submit_response(session, stream_id, hdrs, sizeof(hdrs) / sizeof(hdrs[0]), NULL);
+}
+
+// Handles a complete request on a stream
+static void serve_request(http2_session_t* h2_session, http2_stream_data_t* stream_data)
+{
+    nghttp2_session* session = h2_session->session;
+    int32_t stream_id = stream_data->stream_id;
+
+    if (!is_supported_method(stream_data->request_method))
+    {
+        submit_error(session, stream_id, 405);
+        return;
+    }
+
+    if (!check_rate_limit(h2_session->client_ip))
+    {
+        LOG_WARN(LOG_CAT_SECURITY, "HTTP/2: rate limit exceeded");
+        submit_error(session, stream_id, 429);
+        return;
+    }
+
+    char* path = stream_data->request_path;
+    if (path[0] == '\0')
+    {
+        strcpy(path, "/");
+    }
+
+    char* sanitized = sanitize_url(path);
+    if (!sanitized)
+    {
+        LOG_WARN(LOG_CAT_SECURITY, "HTTP/2: blocked malicious URL");
+        submit_error(session, stream_id, 403);
+        return;
+    }
+
+    char filepath[1024];
+    struct stat st;
+    int status = 500;
+    int fd = open_static_file(sanitized, filepath, sizeof(filepath), &st, &status);
+    free(sanitized);
+
+    if (fd < 0)
+    {
+        submit_error(session, stream_id, status);
+        return;
+    }
+
+    get_mime_type(filepath, stream_data->mime_type, sizeof(stream_data->mime_type));
+    snprintf(stream_data->content_length, sizeof(stream_data->content_length), "%lld", (long long)st.st_size);
+    snprintf(stream_data->etag, sizeof(stream_data->etag), "\"%llx-%llx\"",
+             (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
+    stream_data->fd = fd;
+    stream_data->file_size = (size_t)st.st_size;
+
+    nghttp2_nv hdrs[] = {
+        NV_LIT(":status", "200"),
+        NV("content-type", stream_data->mime_type, strlen(stream_data->mime_type)),
+        NV("content-length", stream_data->content_length, strlen(stream_data->content_length)),
+        NV("etag", stream_data->etag, strlen(stream_data->etag)),
+        NV_LIT("cache-control", "public, max-age=86400"),
+        NV_LIT("x-content-type-options", "nosniff"),
+        NV_LIT("x-frame-options", "DENY"),
+        NV_LIT("referrer-policy", "strict-origin-when-cross-origin"),
+        NV_LIT("strict-transport-security", "max-age=31536000; includeSubDomains"),
+        NV_LIT("server", "Carbon/2.0"),
+    };
+
+    nghttp2_data_provider data_prd;
+    data_prd.source.fd = fd;
+    data_prd.read_callback = file_read_callback;
+
+    bool is_head = strcmp(stream_data->request_method, "HEAD") == 0;
+    int rv = nghttp2_submit_response(session, stream_id, hdrs, sizeof(hdrs) / sizeof(hdrs[0]),
+                                     is_head ? NULL : &data_prd);
+    if (rv != 0)
+    {
+        LOG_ERROR(LOG_CAT_HTTP, "HTTP/2: submit_response failed: %s", nghttp2_strerror(rv));
+        return;
+    }
+
+    LOG_INFO(LOG_CAT_HTTP, "HTTP/2 %s %s -> 200 (%s bytes)", stream_data->request_method, filepath,
+             stream_data->content_length);
+}
+
 // Frame receive callback
 static int on_frame_recv_callback(nghttp2_session* session,
                                   const nghttp2_frame* frame,
                                   void* user_data)
 {
-    (void)user_data;
+    http2_session_t* h2_session = (http2_session_t*)user_data;
 
     switch (frame->hd.type)
     {
     case NGHTTP2_HEADERS:
         if (frame->headers.cat == NGHTTP2_HCAT_REQUEST)
         {
-            log_event("HTTP/2: Received HEADERS frame (request)");
-
-            // Get stream data
             http2_stream_data_t* stream_data =
                 (http2_stream_data_t*)nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
 
             if (stream_data && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
             {
-                // Request is complete, send response
-                char* path = stream_data->request_path;
-                if (strlen(path) == 0)
-                {
-                    strcpy(path, "/");
-                }
-
-                // Sanitize URL
-                char* sanitized = sanitize_url(path);
-                if (!sanitized)
-                {
-                    log_event("HTTP/2: Blocked malicious URL");
-
-                    // Send 403 error
-                    nghttp2_nv hdrs[] = {
-                        {(uint8_t*)":status", (uint8_t*)"403", 7, 3, NGHTTP2_NV_FLAG_NONE},
-                        {(uint8_t*)"content-type", (uint8_t*)"text/plain", 12, 10, NGHTTP2_NV_FLAG_NONE}
-                    };
-                    nghttp2_submit_response(session, frame->hd.stream_id, hdrs, 2, NULL);
-                    break;
-                }
-
-                // Build file path
-                char filepath[512];
-                snprintf(filepath, sizeof(filepath), "www%s",
-                         (strcmp(sanitized, "/") == 0) ? "/index.html" : sanitized);
-                free(sanitized);
-
-                // Open file
-                int fd = open(filepath, O_RDONLY);
-                if (fd == -1)
-                {
-                    log_event("HTTP/2: File not found");
-
-                    // Send 404 error
-                    nghttp2_nv hdrs[] = {
-                        {(uint8_t*)":status", (uint8_t*)"404", 7, 3, NGHTTP2_NV_FLAG_NONE},
-                        {(uint8_t*)"content-type", (uint8_t*)"text/plain", 12, 10, NGHTTP2_NV_FLAG_NONE}
-                    };
-                    nghttp2_submit_response(session, frame->hd.stream_id, hdrs, 2, NULL);
-                    break;
-                }
-
-                // Get file size
-                struct stat st;
-                if (fstat(fd, &st) == -1)
-                {
-                    close(fd);
-                    log_event("HTTP/2: Error getting file size");
-
-                    // Send 500 error
-                    nghttp2_nv hdrs[] = {
-                        {(uint8_t*)":status", (uint8_t*)"500", 7, 3, NGHTTP2_NV_FLAG_NONE},
-                        {(uint8_t*)"content-type", (uint8_t*)"text/plain", 12, 10, NGHTTP2_NV_FLAG_NONE}
-                    };
-                    nghttp2_submit_response(session, frame->hd.stream_id, hdrs, 2, NULL);
-                    break;
-                }
-
-                if (st.st_size < 0 || st.st_size > 0x7FFFFFFFFFFFFFFF)
-                {
-                    close(fd);
-                    log_event("HTTP/2: File size out of bounds");
-
-                    // Send 500 error
-                    nghttp2_nv hdrs[] = {
-                        {(uint8_t*)":status", (uint8_t*)"500", 7, 3, NGHTTP2_NV_FLAG_NONE},
-                        {(uint8_t*)"content-type", (uint8_t*)"text/plain", 12, 10, NGHTTP2_NV_FLAG_NONE}
-                    };
-                    nghttp2_submit_response(session, frame->hd.stream_id, hdrs, 2, NULL);
-                    break;
-                }
-
-                // Get MIME type
-                char* mime_type = get_mime_type(filepath);
-                if (!mime_type)
-                {
-                    mime_type = strdup("application/octet-stream");
-                }
-
-                // Store file info in stream data
-                stream_data->fd = fd;
-                stream_data->file_size = st.st_size;
-                stream_data->mime_type = mime_type;
-
-                // Build response headers - allocate content length string
-                char* content_length = malloc(32);
-                if (!content_length)
-                {
-                    close(fd);
-                    free(mime_type);
-                    stream_data->mime_type = NULL;  // Prevent double-free in cleanup
-                    stream_data->fd = -1;           // Mark fd as already closed
-                    log_event("HTTP/2: Memory allocation failed");
-                    break;
-                }
-                snprintf(content_length, 32, "%ld", (long)st.st_size);
-
-                // Store content_length in stream_data for cleanup
-                stream_data->content_length = content_length;
-
-                nghttp2_nv hdrs[] = {
-                    {(uint8_t*)":status", (uint8_t*)"200", 7, 3, NGHTTP2_NV_FLAG_NONE},
-                    {(uint8_t*)"content-type", (uint8_t*)mime_type, 12, strlen(mime_type), NGHTTP2_NV_FLAG_NONE},
-                    {
-                        (uint8_t*)"content-length", (uint8_t*)content_length, 14, strlen(content_length),
-                        NGHTTP2_NV_FLAG_NONE
-                    },
-                    {(uint8_t*)"server", (uint8_t*)"Carbon/2.0", 6, 10, NGHTTP2_NV_FLAG_NONE}
-                };
-
-                // Submit response with file data provider
-                nghttp2_data_provider data_prd;
-                data_prd.source.fd = fd;
-                data_prd.read_callback = file_read_callback;
-
-                nghttp2_submit_response(session, frame->hd.stream_id, hdrs, 4, &data_prd);
-
-                char log_msg[1024];
-                snprintf(log_msg, sizeof(log_msg), "HTTP/2: Response submitted for %s (%ld bytes)",
-                         filepath, (long)st.st_size);
-                log_event(log_msg);
+                serve_request(h2_session, stream_data);
             }
         }
         break;
     case NGHTTP2_DATA:
-        log_event("HTTP/2: Received DATA frame");
-        break;
-    case NGHTTP2_SETTINGS:
-        log_event("HTTP/2: Received SETTINGS frame");
+        // Request bodies are not supported; answer once the body has been received
+        if (frame->hd.flags & NGHTTP2_FLAG_END_STREAM)
+        {
+            http2_stream_data_t* stream_data =
+                (http2_stream_data_t*)nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
+            if (stream_data && stream_data->fd == -1)
+            {
+                submit_error(session, frame->hd.stream_id, 405);
+            }
+        }
         break;
     default:
         break;
@@ -312,7 +300,6 @@ static int on_stream_close_callback(nghttp2_session* session, int32_t stream_id,
     (void)error_code;
     (void)user_data;
 
-    // Get stream data and clean up
     http2_stream_data_t* stream_data =
         (http2_stream_data_t*)nghttp2_session_get_stream_user_data(session, stream_id);
 
@@ -322,18 +309,9 @@ static int on_stream_close_callback(nghttp2_session* session, int32_t stream_id,
         {
             close(stream_data->fd);
         }
-        if (stream_data->mime_type)
-        {
-            free(stream_data->mime_type);
-        }
-        if (stream_data->content_length)
-        {
-            free(stream_data->content_length);
-        }
         free(stream_data);
+        nghttp2_session_set_stream_user_data(session, stream_id, NULL);
     }
-
-    log_event("HTTP/2: Stream closed");
 
     return 0;
 }
@@ -345,7 +323,6 @@ static int on_header_callback(nghttp2_session* session,
                               const uint8_t* value, size_t valuelen,
                               uint8_t flags, void* user_data)
 {
-
     (void)flags;
     (void)user_data;
 
@@ -355,7 +332,6 @@ static int on_header_callback(nghttp2_session* session,
         return 0;
     }
 
-    // Get stream data
     http2_stream_data_t* stream_data =
         (http2_stream_data_t*)nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
 
@@ -364,7 +340,6 @@ static int on_header_callback(nghttp2_session* session,
         return 0;
     }
 
-    // Process request headers
     if (namelen == 5 && memcmp(name, ":path", 5) == 0)
     {
         size_t copy_len = valuelen < sizeof(stream_data->request_path) - 1
@@ -372,10 +347,14 @@ static int on_header_callback(nghttp2_session* session,
                               : sizeof(stream_data->request_path) - 1;
         memcpy(stream_data->request_path, value, copy_len);
         stream_data->request_path[copy_len] = '\0';
-
-        char log_msg[512];
-        snprintf(log_msg, sizeof(log_msg), "HTTP/2: Request path: %s", stream_data->request_path);
-        log_event(log_msg);
+    }
+    else if (namelen == 7 && memcmp(name, ":method", 7) == 0)
+    {
+        size_t copy_len = valuelen < sizeof(stream_data->request_method) - 1
+                              ? valuelen
+                              : sizeof(stream_data->request_method) - 1;
+        memcpy(stream_data->request_method, value, copy_len);
+        stream_data->request_method[copy_len] = '\0';
     }
 
     return 0;
@@ -386,7 +365,6 @@ static int on_begin_headers_callback(nghttp2_session* session,
                                      const nghttp2_frame* frame,
                                      void* user_data)
 {
-    (void)session;
     (void)user_data;
 
     if (frame->hd.type != NGHTTP2_HEADERS ||
@@ -395,7 +373,6 @@ static int on_begin_headers_callback(nghttp2_session* session,
         return 0;
     }
 
-    // Allocate stream data
     http2_stream_data_t* stream_data = calloc(1, sizeof(http2_stream_data_t));
     if (!stream_data)
     {
@@ -414,32 +391,20 @@ static int on_begin_headers_callback(nghttp2_session* session,
     return 0;
 }
 
-// Data chunk receive callback
-static int on_data_chunk_recv_callback(nghttp2_session* session, uint8_t flags,
-                                       int32_t stream_id, const uint8_t* data,
-                                       size_t len, void* user_data)
-{
-    (void)session;
-    (void)flags;
-    (void)stream_id;
-    (void)data;
-    (void)len;
-    (void)user_data;
-
-    // Handle POST data if needed
-    return 0;
-}
-
 // Initialize HTTP/2 session
-int http2_session_init(http2_session_t* h2_session, int client_socket, SSL* ssl)
+int http2_session_init(http2_session_t* h2_session, int client_socket, SSL* ssl, uint32_t client_ip)
 {
+    h2_session->session = NULL;
     h2_session->client_socket = client_socket;
     h2_session->ssl = ssl;
+    h2_session->client_ip = client_ip;
     h2_session->handshake_complete = false;
 
-    // Setup callbacks
     nghttp2_session_callbacks* callbacks;
-    nghttp2_session_callbacks_new(&callbacks);
+    if (nghttp2_session_callbacks_new(&callbacks) != 0)
+    {
+        return -1;
+    }
 
     nghttp2_session_callbacks_set_send_callback(callbacks, send_callback);
     nghttp2_session_callbacks_set_recv_callback(callbacks, recv_callback);
@@ -447,35 +412,34 @@ int http2_session_init(http2_session_t* h2_session, int client_socket, SSL* ssl)
     nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, on_stream_close_callback);
     nghttp2_session_callbacks_set_on_header_callback(callbacks, on_header_callback);
     nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, on_begin_headers_callback);
-    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, on_data_chunk_recv_callback);
 
-    // Create server session
     int rv = nghttp2_session_server_new(&h2_session->session, callbacks, h2_session);
     nghttp2_session_callbacks_del(callbacks);
 
     if (rv != 0)
     {
-        log_event("HTTP/2: Failed to create session");
+        LOG_ERROR(LOG_CAT_HTTP, "HTTP/2: Failed to create session");
         return -1;
     }
 
-    // Send initial SETTINGS frame
     nghttp2_settings_entry settings[] = {
         {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 100},
-        {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 65535}
+        {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 65535},
+        {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, 16384},
     };
 
     rv = nghttp2_submit_settings(h2_session->session, NGHTTP2_FLAG_NONE,
                                  settings, sizeof(settings) / sizeof(settings[0]));
     if (rv != 0)
     {
-        log_event("HTTP/2: Failed to submit settings");
+        LOG_ERROR(LOG_CAT_HTTP, "HTTP/2: Failed to submit settings");
         nghttp2_session_del(h2_session->session);
+        h2_session->session = NULL;
         return -1;
     }
 
     h2_session->handshake_complete = true;
-    log_event("HTTP/2: Session initialized");
+    LOG_DEBUG(LOG_CAT_HTTP, "HTTP/2: Session initialized");
 
     return 0;
 }
@@ -490,96 +454,62 @@ void http2_session_cleanup(http2_session_t* h2_session)
     }
 }
 
-// Send HTTP/2 response
-int http2_send_response(http2_session_t* h2_session, int32_t stream_id,
-                        const char* data, size_t len, bool end_stream)
-{
-    (void)data; // Unused in current implementation
-    (void)len; // Unused in current implementation
-    (void)end_stream; // Unused in current implementation
-
-    // Send response headers
-    nghttp2_nv hdrs[] = {
-        {(uint8_t*)":status", (uint8_t*)"200", 7, 3, NGHTTP2_NV_FLAG_NONE},
-        {(uint8_t*)"content-type", (uint8_t*)"text/html", 12, 9, NGHTTP2_NV_FLAG_NONE},
-        {(uint8_t*)"server", (uint8_t*)"Carbon/2.0", 6, 10, NGHTTP2_NV_FLAG_NONE}
-    };
-
-    int rv = nghttp2_submit_response(h2_session->session, stream_id, hdrs, 3, NULL);
-    if (rv != 0)
-    {
-        return -1;
-    }
-
-    return nghttp2_session_send(h2_session->session);
-}
-
-// Send HTTP/2 error response
-int http2_send_error(http2_session_t* h2_session, int32_t stream_id,
-                     int status_code, const char* message)
-{
-    char status_str[4];
-    snprintf(status_str, sizeof(status_str), "%d", status_code);
-
-    nghttp2_nv hdrs[] = {
-        {(uint8_t*)":status", (uint8_t*)status_str, 7, strlen(status_str), NGHTTP2_NV_FLAG_NONE},
-        {(uint8_t*)"content-type", (uint8_t*)"text/plain", 12, 10, NGHTTP2_NV_FLAG_NONE}
-    };
-
-    int rv = nghttp2_submit_response(h2_session->session, stream_id, hdrs, 2, NULL);
-    if (rv != 0)
-    {
-        return -1;
-    }
-
-    if (message)
-    {
-        nghttp2_data_provider prd;
-        prd.source.ptr = (void*)message;
-        prd.read_callback = NULL;
-
-        nghttp2_submit_data(h2_session->session, NGHTTP2_FLAG_END_STREAM,
-                            stream_id, &prd);
-    }
-
-    return nghttp2_session_send(h2_session->session);
-}
-
 // Handle HTTP/2 connection
-int http2_handle_connection(http2_session_t* h2_session)
+void http2_handle_connection(http2_session_t* h2_session, volatile sig_atomic_t* running)
 {
-    // Receive and process frames first
-    int rv = nghttp2_session_recv(h2_session->session);
-    if (rv != 0)
+    nghttp2_session* session = h2_session->session;
+    struct pollfd pfd = {.fd = h2_session->client_socket, .events = 0, .revents = 0};
+    time_t last_activity = time(NULL);
+    bool goaway_sent = false;
+
+    while (*running)
     {
-        if (rv == NGHTTP2_ERR_EOF)
+        int rv = nghttp2_session_send(session);
+        if (rv != 0)
         {
-            log_event("HTTP/2: Connection closed");
-            return 0;
+            LOG_DEBUG(LOG_CAT_HTTP, "HTTP/2: send failed: %s", nghttp2_strerror(rv));
+            return;
         }
-        char err_msg[128];
-        snprintf(err_msg, sizeof(err_msg), "HTTP/2: Session receive failed: %s", nghttp2_strerror(rv));
-        log_event(err_msg);
-        return -1;
-    }
 
-    // Send all pending data
-    rv = nghttp2_session_send(h2_session->session);
-    if (rv != 0)
-    {
-        char err_msg[128];
-        snprintf(err_msg, sizeof(err_msg), "HTTP/2: Session send failed: %s", nghttp2_strerror(rv));
-        log_event(err_msg);
-        return -1;
-    }
+        rv = nghttp2_session_recv(session);
+        if (rv != 0)
+        {
+            if (rv != NGHTTP2_ERR_EOF)
+                LOG_DEBUG(LOG_CAT_HTTP, "HTTP/2: recv failed: %s", nghttp2_strerror(rv));
+            return;
+        }
 
-    // Check if session wants to terminate
-    if (nghttp2_session_want_read(h2_session->session) == 0 &&
-        nghttp2_session_want_write(h2_session->session) == 0)
-    {
-        log_event("HTTP/2: Session terminated normally");
-        return 0;
-    }
+        bool want_read = nghttp2_session_want_read(session);
+        bool want_write = nghttp2_session_want_write(session);
+        if (!want_read && !want_write)
+        {
+            return; // Session finished normally
+        }
 
-    return 1;
+        if (time(NULL) - last_activity >= HTTP2_IDLE_TIMEOUT_SEC)
+        {
+            if (goaway_sent)
+                return;
+            nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(session),
+                                  NGHTTP2_NO_ERROR, NULL, 0);
+            goaway_sent = true;
+            continue;
+        }
+
+        pfd.events = (short)((want_read ? POLLIN : 0) | (want_write ? POLLOUT : 0));
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, HTTP2_POLL_INTERVAL_MS);
+        if (ready < 0)
+        {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+        if (ready > 0)
+        {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+                return;
+            last_activity = time(NULL);
+        }
+    }
 }
