@@ -183,7 +183,7 @@ jobs:
           # Check logs for startup success
           docker logs carbon-test
           # Test HTTP endpoint from inside the container
-          if docker exec carbon-test curl -f -s http://localhost:8080/ > /dev/null; then
+          if docker exec carbon-test wget -q --spider http://127.0.0.1:8080/; then
             echo "✓ HTTP endpoint responding"
           else
             echo "WARNING: HTTP endpoint not responding (this may be expected in CI environment)"

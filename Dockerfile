@@ -1,4 +1,4 @@
-FROM alpine:3.19 AS builder
+FROM alpine:3.24 AS builder
 
 # Install build dependencies
 RUN apk add --no-cache \
@@ -26,7 +26,7 @@ ARG MTUNE=generic
 RUN make clean && make release MARCH=$MARCH MTUNE=$MTUNE
 
 
-FROM alpine:3.19
+FROM alpine:3.24
 
 LABEL maintainer="Carbon Team" \
       version="1.0" \
@@ -38,7 +38,6 @@ RUN apk add --no-cache \
     nghttp2-libs \
     zlib \
     ca-certificates \
-    curl \
     && rm -rf /var/cache/apk/* /tmp/*
 
 RUN addgroup -g 1000 carbon && \
@@ -80,5 +79,7 @@ EXPOSE 8080 8443
 
 ENTRYPOINT ["/app/entrypoint.sh"]
 
+# busybox wget follows redirects, so with USE_HTTPS=true it would chase the 301 and fail on
+# certificate checks. Accept any 2xx or 3xx from the HTTP listener instead.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f -s http://localhost:${PORT:-8080}/ || exit 1
+    CMD wget -S --spider http://127.0.0.1:${PORT:-8080}/ 2>&1 | grep -q "HTTP/1.1 [23]" || exit 1

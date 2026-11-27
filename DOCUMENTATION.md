@@ -664,11 +664,12 @@ method, target and status. HTTP/2 requests are logged as
 
 ### Image
 
-The `Dockerfile` builds in two stages on Alpine 3.19:
+The `Dockerfile` builds in two stages on Alpine 3.24:
 
 1. The builder stage installs the toolchain and libraries and runs `make release`.
-2. The runtime stage installs only the shared libraries and `curl`, creates the user `carbon`
-   (UID and GID 1000), and copies the binary, `www/`, `server.conf` and `entrypoint.sh` into `/app`.
+2. The runtime stage installs only the shared libraries Carbon links against, creates the user
+   `carbon` (UID and GID 1000), and copies the binary, `www/`, `server.conf` and `entrypoint.sh`
+   into `/app`.
 
 | Path                    | Purpose                                     |
 | ----------------------- | ------------------------------------------- |
@@ -679,7 +680,7 @@ The `Dockerfile` builds in two stages on Alpine 3.19:
 | `/app/ssl/cert`, `/app/ssl/key` | Certificate and key (mode `700`, owned by `carbon`) |
 
 The container runs as `carbon`, exposes ports 8080 and 8443, and has a health check that requests
-`http://localhost:$PORT/` every 30 seconds.
+`http://127.0.0.1:$PORT/` with busybox `wget` every 30 seconds.
 
 The image is built with `make release MARCH=x86-64-v2 MTUNE=generic`, so it runs on any x86-64 CPU
 with SSE4.2 and POPCNT (roughly 2009 onwards). For a build tuned to the build host, pass
