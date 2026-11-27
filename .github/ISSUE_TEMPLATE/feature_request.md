@@ -1,20 +1,24 @@
 ---
 name: Feature request
-about: Suggest an idea for Carbon future development
+about: Propose new functionality or a change in behaviour
 title: ''
 labels: Feature
 assignees: ''
 
 ---
 
-**Is your feature request related to a problem? Please describe.**
-A clear and concise description of what the problem is. Ex. I'm always frustrated when [...]
+## Problem
 
-**Describe the solution you'd like**
-A clear and concise description of what you want to happen.
+<!-- What you are trying to do and why Carbon does not support it today. -->
 
-**Describe alternatives you've considered**
-A clear and concise description of any alternative solutions or features you've considered.
+## Proposed solution
 
-**Additional context**
-Add any other context or screenshots about the feature request here.
+<!-- How it should work: new configuration keys, request or response behaviour, defaults. -->
+
+## Alternatives considered
+
+<!-- Other approaches, or how you work around it now. -->
+
+## Additional context
+
+<!-- Related standards (RFC numbers), other servers that implement it, or links. -->

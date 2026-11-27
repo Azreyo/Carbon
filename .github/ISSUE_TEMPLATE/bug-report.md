@@ -1,79 +1,75 @@
 ---
-name: Bug Report
-about: Report a bug or issue with Carbon HTTP Server
+name: Bug report
+about: Report incorrect behaviour, a crash or a build failure
 title: ''
 labels: bug
 assignees: ''
 
 ---
 
-## Bug Description
- A clear and concise description of what the bug is
+<!--
+Security vulnerabilities must not be reported here. See SECURITY.md.
+-->
+
+## Description
+
+<!-- What went wrong, in one or two sentences. -->
 
 ## Environment
-- **Carbon Version:** <!-- e.g., commit hash or version -->
-- **OS:** <!-- e.g., Ubuntu 22.04, Debian 11 -->
-- **Architecture:** <!-- e.g., x86_64, ARM64 -->
-- **Compiler Version:** <!-- e.g., gcc 11. 4. 0 -->
 
-## 🔧 Configuration
-Provide relevant sections from your server. conf
+- Commit: <!-- output of `git rev-parse --short HEAD` -->
+- Distribution: <!-- e.g. Debian 12, Ubuntu 24.04, Alpine (Docker image) -->
+- Architecture: <!-- e.g. x86_64, aarch64 -->
+- Compiler: <!-- output of `gcc --version | head -1` -->
+- Build target: <!-- make, make debug, make release, make asan, Docker -->
+
+## Configuration
+
+<!-- The relevant lines from server.conf, or the environment variables if you use Docker. -->
+
 ```conf
-port = 
-use_https = 
-enable_http2 = 
-enable_websocket = 
-max_threads = 
+port =
+use_https =
+https_port =
+enable_http2 =
+enable_websocket =
+max_threads =
 ```
 
-## Steps to Reproduce
-1. Start the Carbon server with HTTPS enabled (`use_https = true`)
-2. Configure HTTP/2 in server.conf (`enable_http2 = true`)
-3. Send 100 concurrent requests using:  `h2load -n 100 -c 10 https://localhost:8080/`
-4. Server crashes after approximately 50 requests
+## Steps to reproduce
 
-## Expected Behavior
-What you expected to happened
+<!-- The exact commands or requests, e.g. a curl, h2load or wscat invocation. -->
 
-## Actual Behavior
-What actually happened
+1.
+2.
+3.
+
+## Expected behaviour
+
+## Actual behaviour
+
+<!-- Include the status code, response headers or error message you received. -->
 
 ## Logs
-Paste relevant log output from log/server.log
+
+<!-- Relevant lines from the log file (log/server.log by default). Remove client IP addresses
+     you do not want to publish. For crashes, a backtrace or a `make asan` report helps most. -->
+
 ```
-[Paste logs here]
 ```
 
-## Additional Context
+## Affected area
 
-### Protocol Information
-- **Protocol Used:** <!-- HTTP/1.1, HTTP/2, WebSocket, etc. -->
-- **Connection Type:** <!-- HTTP, HTTPS, WS, WSS -->
-- **Browser/Client:** <!-- e.g., curl, Chrome 120, Firefox 121, wscat -->
+- [ ] HTTP/1.1
+- [ ] TLS
+- [ ] HTTP/2
+- [ ] WebSocket
+- [ ] Configuration parsing
+- [ ] File cache or compression
+- [ ] Logging
+- [ ] Docker image
+- [ ] Build
 
-### Performance Impact
-- [ ] Server crashes
-- [ ] Memory leak observed
-- [ ] High CPU usage
-- [ ] Connection timeouts
-- [ ] Slow response times
-- [ ] Other:  
+## Additional context
 
-### Component Affected
-- [ ] Core HTTP server
-- [ ] SSL/TLS handling
-- [ ] HTTP/2 implementation
-- [ ] WebSocket implementation
-- [ ] Configuration parser
-- [ ] File caching
-- [ ] Logging system
-- [ ] Other: 
-
-## Screenshots/Output
-If applicable, add screenshots or command output
-
-## Possible Solution
-Optional: suggest a fix or workaround if you have one
-
-## Related Issues
-Link to any related issues or PRs
+<!-- Anything else: whether it worked on an earlier commit, a possible cause, related issues. -->

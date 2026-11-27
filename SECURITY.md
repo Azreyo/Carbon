@@ -1,218 +1,153 @@
 # Security Policy
 
-## Supported Versions
+## Supported versions
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.x     | :white_check_mark: |
+Carbon has no tagged releases yet. Security fixes are made on the `main` branch only, so run a
+recent commit from `main`.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-If you discover a security vulnerability in Carbon HTTP Server, please report it responsibly:
+Do not report an undisclosed vulnerability in a public issue, pull request or discussion.
 
-1. **Do NOT** open a public GitHub issue for security vulnerabilities
-2. Email your findings to the maintainers privately
-3. Include detailed steps to reproduce the vulnerability
-4. Allow reasonable time for a fix before public disclosure
+Report it privately through GitHub's private vulnerability reporting: open the **Security** tab of
+the repository and choose **Report a vulnerability**. Please include:
 
-## Security Features
+- the commit you tested
+- the `server.conf` settings needed to trigger the problem
+- steps to reproduce, or a proof of concept
+- the impact you observed (crash, memory disclosure, file read outside the web root, and so on)
 
-Carbon HTTP Server implements multiple layers of security:
+The maintainer will acknowledge the report, work with you on a fix and a disclosure date, and
+credit you in the fix unless you prefer to stay anonymous.
 
-### SSL/TLS Encryption
+### Scope
 
-- Full HTTPS support with OpenSSL integration
-- Modern cipher suites with TLS 1.2+ support
-- ALPN (Application-Layer Protocol Negotiation) for HTTP/2
-- Configurable certificate and key paths
+In scope:
 
-```conf
-use_https = true
-ssl_cert_path = ssl/cert/cert.pem
-ssl_key_path = ssl/key/key.key
+- the server code in `src/`
+- the Docker image built from this repository's `Dockerfile` and `entrypoint.sh`
+
+Out of scope:
+
+- vulnerabilities in OpenSSL, nghttp2, libmagic or zlib themselves; please report those upstream
+- problems that require an attacker to control `server.conf` or write to the web root
+- exhausting worker threads by holding many connections open, which is a known limitation (see
+  [Known limitations](#known-limitations))
+
+## Security measures
+
+### TLS
+
+- TLS 1.2 is the minimum version. SSLv2, SSLv3, TLS 1.0 and TLS 1.1 are disabled.
+- TLS 1.3 suites: `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`,
+  `TLS_AES_128_GCM_SHA256`.
+- TLS 1.2 suites: ECDHE with AES-GCM or ChaCha20-Poly1305 only. CBC, RC4, 3DES, export and
+  anonymous suites are excluded.
+- TLS compression, renegotiation and session tickets are disabled, and the server's cipher order
+  is preferred.
+- HTTP/2 is only offered over TLS (`h2`). Cleartext HTTP/2 (`h2c`) is not supported.
+
+### Request handling
+
+- Only `GET` and `HEAD` are served. Any other method gets `405` and the connection is closed;
+  request bodies are never read.
+- Request paths are normalised and then opened with `openat2(RESOLVE_BENEATH)` relative to the web
+  root, with a `realpath` check as a fallback on kernels without `openat2`. Neither `..` segments
+  nor symlinks can reach files outside the web root.
+- Size limits: the request line and headers together may not exceed 16 KB (`431`), and the URL may
+  not exceed 2048 bytes (`414`).
+- Timeouts: 10 seconds to complete the TLS handshake, 10 seconds to send a full header block,
+  5 seconds of idle time between keep-alive requests, and 30 seconds for the client to accept
+  data. A keep-alive connection is closed after 100 requests.
+
+### Rate limiting
+
+Requests are counted per IPv4 address in a 60-second window. The limit is computed once at startup
+from a base of 100 requests per minute, scaled by CPU count, memory and `max_connections`; the
+chosen value is written to the log. Clients over the limit receive `429 Too Many Requests` with
+`Retry-After: 60`, on both HTTP/1.1 and HTTP/2.
+
+### WebSocket
+
+- The upgrade handshake is validated, including `Sec-WebSocket-Key`.
+- Client frames must be masked, as RFC 6455 requires.
+- Frame payloads are limited to 1 MiB.
+- Text messages that arrive in a single frame are checked for valid UTF-8; invalid ones close the
+  connection with code `1007`.
+
+### Response headers
+
+HTTP/1.1 file and error responses include the headers below. `304 Not Modified` responses, the
+WebSocket `101` response and HTTP/2 responses do not carry the full set.
+
+| Header                      | Value                                                  |
+| --------------------------- | ------------------------------------------------------ |
+| `X-Content-Type-Options`    | `nosniff`                                              |
+| `X-Frame-Options`           | `DENY`                                                 |
+| `Referrer-Policy`           | `strict-origin-when-cross-origin`                      |
+| `Permissions-Policy`        | `geolocation=(), microphone=(), camera=()`             |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains`                  |
+| `Content-Security-Policy`   | see below                                              |
+
+The Content Security Policy is:
+
+```
+default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+font-src 'self' https://fonts.gstatic.com; script-src 'self'; img-src 'self' data:;
+frame-ancestors 'none'; base-uri 'self'; form-action 'self';
 ```
 
-### Security Headers
+Pages that load scripts, styles or fonts from other origins will be blocked by this policy. It is
+set at compile time in `src/server.c` (`SECURITY_HEADERS`).
 
-All responses include security headers by default:
+### Build hardening
 
-| Header | Value | Purpose |
-|--------|-------|---------|
-| `X-Content-Type-Options` | `nosniff` | Prevents MIME-type sniffing |
-| `X-Frame-Options` | `SAMEORIGIN` | Clickjacking protection |
-| `X-XSS-Protection` | `1; mode=block` | XSS filter protection |
-| `Content-Security-Policy` | `default-src 'self'` | CSP protection |
-| `Strict-Transport-Security` | `max-age=31536000` | HTTPS enforcement (when enabled) |
-| `Referrer-Policy` | `strict-origin-when-cross-origin` | Referrer information control |
-
-### Rate Limiting
-
-Dynamic rate limiting protects against abuse and DDoS attacks:
-
-- Configurable request limits per time window
-- CPU-based adaptive rate limiting
-- Per-IP tracking with automatic cleanup
-- Returns `429 Too Many Requests` when limits exceeded
-
-### Input Validation & Sanitization
-
-- URL sanitization to prevent path traversal attacks
-- Request size limits (`MAX_REQUEST_SIZE = 16384`)
-- Filename and path validation
-- Buffer overflow protection with bounded string operations
-
-### Memory Safety
-
-- Stack protector enabled (`-fstack-protector-strong`)
-- FORTIFY_SOURCE level 2
-- Position Independent Executable (PIE)
-- RELRO (Relocation Read-Only) linking
-- No strict overflow (`-fno-strict-overflow`)
-
-### Docker Security
-
-When running in Docker, additional security measures are applied:
-
-```yaml
-security_opt:
-  - no-new-privileges:true
-cap_drop:
-  - ALL
-read_only: true
-```
-
-- Non-root user execution (`carbon:carbon`)
-- Dropped capabilities
-- Read-only root filesystem
-- Temporary filesystem for `/tmp`
-- No privilege escalation
-
-## Secure Configuration Recommendations
-
-### Production Checklist
-
-1. **Enable HTTPS**
-   ```conf
-   use_https = true
-   ```
-
-2. **Use valid SSL certificates**
-   - Obtain certificates from a trusted CA (e.g., Let's Encrypt)
-   - Keep private keys secure with proper file permissions
-
-3. **Set appropriate log mode**
-   ```conf
-   log_mode = classic  # Avoid debug/advanced in production
-   ```
-
-4. **Limit connections and threads**
-   ```conf
-   max_threads = 4
-   max_connections = 1024
-   ```
-
-5. **Restrict network binding**
-   ```conf
-   server_name = 127.0.0.1  # Or specific interface
-   ```
-
-### File Permissions
-
-```bash
-# Server binary
-chmod 500 server
-
-# Configuration files
-chmod 600 server.conf
-
-# SSL certificates
-chmod 600 ssl/cert/cert.pem
-chmod 600 ssl/key/key.key
-
-# WWW directory (read-only)
-chmod -R 444 www/
-chmod 555 www/
-```
-
-### Firewall Rules
-
-```bash
-# Allow HTTP (if needed)
-sudo ufw allow 8080/tcp
-
-# Allow HTTPS
-sudo ufw allow 8443/tcp
-
-# Deny all other incoming
-sudo ufw default deny incoming
-```
-
-## Known Security Considerations
-
-### WebSocket Security
-
-When enabling WebSocket support:
-
-- WebSocket connections validate the `Sec-WebSocket-Key` header
-- Frame masking is enforced per RFC 6455
-- UTF-8 validation for text frames
-- Proper close frame handling
-
-```conf
-enable_websocket = true  # Only enable if needed
-```
-
-### HTTP/2 Security
-
-HTTP/2 is only available over HTTPS (h2), not cleartext (h2c):
-
-```conf
-use_https = true
-enable_http2 = true
-```
-
-### Logging Security
-
-- Sensitive data is sanitized in log output
-- Log files should have restricted permissions
-- Consider log rotation to prevent disk exhaustion
-
-```conf
-log_file = log/server.log
-log_mode = classic
-```
-
-## Build Security
-
-The Makefile includes security-focused compiler flags:
+The default `make` target builds with:
 
 ```makefile
-CFLAGS += -fstack-protector-strong
-CFLAGS += -fPIE -D_FORTIFY_SOURCE=2
-CFLAGS += -Wformat -Wformat-security -Werror=format-security
-LDFLAGS = -Wl,-z,relro,-z,now -pie
+-fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2 -fno-strict-overflow
+-Wformat -Wformat-security -Werror=format-security
+-Wl,-z,relro,-z,now -pie
 ```
 
-## Security Updates
+`make asan` builds with AddressSanitizer and UndefinedBehaviorSanitizer. The test scripts fail on
+any sanitizer report.
 
-- Monitor the repository for security updates
-- Keep dependencies (OpenSSL, nghttp2, zlib) updated
-- Rebuild after dependency updates
+### Docker
 
-## Disclaimer
+The image runs the server as the unprivileged `carbon` user. `docker-compose.yml` additionally
+drops all capabilities, sets `no-new-privileges`, mounts the web root read-only and uses a
+read-only root filesystem.
 
-Carbon HTTP Server is provided for educational and testing purposes. While security measures are implemented, the software:
+## Deployment recommendations
 
-- Has not undergone formal security audit
-- May contain undiscovered vulnerabilities
-- Should be thoroughly tested before production use
+- **Limit exposure.** Carbon listens on all IPv4 interfaces. `server_name` only affects log lines
+  and the HTTPS redirect; it does not restrict which address the server binds to. Use a firewall
+  or a reverse proxy to control who can reach it.
+- **Do not run as root.** To use port 443 without root, either grant the binary the capability
+  (`sudo setcap cap_net_bind_service=+ep ./server`) or run Carbon on a high port behind a reverse
+  proxy.
+- **Use real certificates.** Self-signed certificates are for testing only. Keep the private key
+  readable only by the user that runs the server (`chmod 600`).
+- **Keep the web root read-only for the server.** The server only needs to read `www_path`.
+  Make it owned by a different user, for example:
 
-**Always perform your own security assessment before deploying in production environments.**
+  ```sh
+  find www -type d -exec chmod 755 {} +
+  find www -type f -exec chmod 644 {} +
+  ```
 
-## References
+- **Treat logs as sensitive.** Access lines contain the client IP address, the method and the full
+  request target, including any query string. Restrict access to the log directory and avoid
+  `log_mode = debug` or `advanced` in production.
+- **Enable only what you use.** Leave `enable_websocket` and `enable_http2` off unless you need
+  them.
+- **Keep dependencies current.** Rebuild Carbon after updating OpenSSL, nghttp2, libmagic or zlib.
 
-- [OWASP Secure Headers Project](https://owasp.org/www-project-secure-headers/)
-- [Mozilla SSL Configuration Generator](https://ssl-config.mozilla.org/)
-- [RFC 6455 - WebSocket Protocol](https://tools.ietf.org/html/rfc6455)
-- [RFC 7540 - HTTP/2](https://tools.ietf.org/html/rfc7540)
-- [OpenSSL Security](https://www.openssl.org/policies/secpolicy.html)
+## Known limitations
+
+- Carbon has not had an external security audit.
+- Each open connection occupies a worker thread until it closes. Rate limiting counts requests, not
+  connections, so a client that holds many WebSocket or HTTP/2 connections open can occupy every
+  worker. Running behind a reverse proxy that limits connections per client mitigates this.
+- Only IPv4 is supported.

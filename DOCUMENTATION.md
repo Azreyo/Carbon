@@ -1,1056 +1,1111 @@
-# Carbon HTTP Server - Complete Documentation
+# Carbon Reference
 
-> **Note**: This documentation reflects the current implementation. Carbon is actively developed and continuously improved.
+This document describes how Carbon behaves, how it is configured and how the code is organised.
+For installation and a quick start, see [README.md](README.md).
 
-## Table of Contents
+Everything here describes the code in this repository. Limits and timeouts listed as constants are
+compile-time values in the source, not configuration options.
 
-1. [Introduction](#introduction)
-2. [Architecture Overview](#architecture-overview)
-3. [Installation & Setup](#installation--setup)
-4. [Configuration Reference](#configuration-reference)
-5. [API Reference](#api-reference)
-6. [HTTP/2 Implementation](#http2-implementation)
-7. [WebSocket Implementation](#websocket-implementation)
-8. [Security Features](#security-features)
-9. [Performance Tuning](#performance-tuning)
-10. [Troubleshooting](#troubleshooting)
-11. [Development Guide](#development-guide)
+## Contents
 
----
-
-## Introduction
-
-Carbon is a high-performance HTTP/HTTPS server written in C for Linux systems. It provides modern web server capabilities including HTTP/2, WebSocket support, SSL/TLS encryption, and advanced security features.
-
-### Key Features
-
-- **HTTP/2 Protocol**: Full implementation with ALPN negotiation, multiplexing, and HPACK compression
-- **WebSocket Support**: RFC 6455 compliant with secure WebSocket (wss://) support
-- **SSL/TLS Encryption**: OpenSSL integration with modern cipher suites and ALPN
-- **Asynchronous I/O**: Epoll-based event handling for high concurrency
-- **Thread Pooling**: Efficient multi-threaded request handling with task queue
-- **Performance Optimizations**: mmap caching, buffer pooling, zero-copy transfers, gzip compression
-- **Security**: Dynamic rate limiting, security headers, input sanitization, memory safety
-- **Docker Support**: Full containerization with Docker and Docker Compose
-
-### System Requirements
-
-- **Operating System**: Linux (kernel 2.6.27+)
-- **Compiler**: GCC 4.8+ or Clang 3.4+
-- **Dependencies**:
-  - OpenSSL 1.1.0+ (libssl-dev)
-  - libmagic (libmagic-dev)
-  - nghttp2 1.0.0+ (libnghttp2-dev)
-  - zlib (zlib1g-dev)
-  - pthread (usually included)
-  - pkg-config
+1. [Overview](#1-overview)
+2. [Architecture](#2-architecture)
+3. [Configuration](#3-configuration)
+4. [HTTP/1.1 request handling](#4-http11-request-handling)
+5. [TLS](#5-tls)
+6. [HTTP/2](#6-http2)
+7. [WebSocket](#7-websocket)
+8. [Logging](#8-logging)
+9. [Docker](#9-docker)
+10. [Internal API](#10-internal-api)
+11. [Development](#11-development)
+12. [Troubleshooting](#12-troubleshooting)
+13. [References](#13-references)
 
 ---
 
-## Architecture Overview
+## 1. Overview
 
-### Server Architecture
+Carbon is a static file server. It serves files from one directory (the web root) over:
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     Carbon HTTP Server                       │
-├─────────────────────────────────────────────────────────────┤
-│  Main Thread (Epoll Event Loop)                             │
-│  ├─── Socket Management                                     │
-│  ├─── Connection Acceptance                                 │
-│  └─── Event Distribution                                    │
-├─────────────────────────────────────────────────────────────┤
-│  Worker Thread Pool                                         │
-│  ├─── HTTP/1.1 Handler                                      │
-│  ├─── HTTP/2 Handler (nghttp2)                              │
-│  ├─── WebSocket Handler                                     │
-│  └─── SSL/TLS Handler (OpenSSL)                             │
-├─────────────────────────────────────────────────────────────┤
-│  Performance Layer                                          │
-│  ├─── Task Queue (Lock-free)                                │
-│  ├─── Buffer Pool                                           │
-│  ├─── Memory-Mapped File Cache                              │
-│  └─── CPU Affinity Manager                                  │
-├─────────────────────────────────────────────────────────────┤
-│  Core Services                                              │
-│  ├─── Configuration Manager                                │
-│  ├─── Logging System                                        │
-│  ├─── Dynamic Rate Limiter                                  │
-│  ├─── Gzip Compression                                      │
-│  └─── MIME Type Detection                                   │
-└─────────────────────────────────────────────────────────────┘
-```
+- HTTP/1.0 and HTTP/1.1, with keep-alive and pipelining
+- HTTPS (TLS 1.2 and 1.3, via OpenSSL)
+- HTTP/2 over TLS, negotiated with ALPN (via nghttp2)
+- WebSocket (RFC 6455) over plain HTTP and over HTTPS, as an echo endpoint
 
-### Request Flow
+Only `GET` and `HEAD` are served. Carbon does not run scripts, proxy requests, list directories or
+host more than one site.
 
-1. **Connection Acceptance**: Main thread accepts incoming connections via epoll
-2. **SSL/TLS Handshake**: If HTTPS is enabled, OpenSSL performs handshake
-3. **Protocol Negotiation**: ALPN determines HTTP/2 or HTTP/1.1
-4. **Request Processing**: Worker thread handles the request
-5. **Response Generation**: Content is prepared and sent to client
-6. **Connection Management**: Keep-alive or close based on protocol
+### Requirements
 
-### File Structure
+| Component | Notes                                                                              |
+| --------- | ---------------------------------------------------------------------------------- |
+| Linux     | `openat2(2)` (Linux 5.6+) is used when available; older kernels use a fallback    |
+| GCC, Make | The Makefile calls `gcc` and uses GCC-specific flags                               |
+| OpenSSL   | 1.1.1 or newer (TLS 1.3, `SSL_OP_NO_RENEGOTIATION`)                                |
+| nghttp2   | `libnghttp2`                                                                       |
+| libmagic  | MIME detection for files with unknown extensions                                  |
+| zlib      | gzip compression                                                                   |
 
-```
-Carbon/
-├── src/
-│   ├── server.c           # Main server implementation
-│   ├── server_config.h    # Configuration structures
-│   ├── server_config.c    # Configuration management
-│   ├── config_parser.c    # Config file parser
-│   ├── http2.c            # HTTP/2 implementation
-│   ├── http2.h            # HTTP/2 headers
-│   ├── websocket.c        # WebSocket implementation
-│   ├── websocket.h        # WebSocket headers
-│   ├── performance.c      # Performance optimizations
-│   ├── performance.h      # Performance headers
-│   └── bin/               # Compiled object files
-├── www/                   # Web root directory
-├── ssl/                   # SSL certificates
-│   ├── cert/              # Certificate directory
-│   └── key/               # Private key directory
-├── log/                   # Log files
-├── Makefile              # Build configuration
-├── Dockerfile            # Docker configuration
-├── docker-compose.yml    # Docker Compose file
-└── server.conf           # Server configuration
-```
+Listeners are IPv4 only.
 
 ---
 
-## Installation & Setup
+## 2. Architecture
 
-### Quick Installation
+### Threads
 
-```bash
-# Install dependencies
-sudo apt-get update
-sudo apt-get install -y build-essential libssl-dev libmagic-dev libnghttp2-dev zlib1g-dev pkg-config
-
-# Clone and build
-git clone https://github.com/Azreyo/Carbon.git
-cd Carbon
-make
-
-# Setup directories
-mkdir -p ssl/cert ssl/key log www
-
-# Generate test certificates
-openssl req -x509 -nodes -days 365 -newkey rsa:4096 \
-  -keyout ssl/key/key.key -out ssl/cert/cert.pem \
-  -subj "/C=US/ST=State/L=City/O=Carbon/CN=localhost"
-
-# Run server
-./server
+```
+  listener thread (HTTP port)  ──┐
+                                 ├──>  worker_queue  ──>  worker threads (max_threads)
+  listener thread (HTTPS port) ──┘     (task_queue_t,       each runs handle_connection()
+                                        up to 2048)         until the connection closes
 ```
 
-### Build Options
+- One **listener thread** per port polls its socket every 250 ms, accepts connections with
+  `accept4()` and pushes the socket onto a shared queue.
+- **Worker threads** take sockets off the queue and handle each connection from start to finish:
+  TLS handshake, every request on the connection, and any WebSocket or HTTP/2 session.
+- The **main thread** sleeps until `SIGINT` or `SIGTERM`, then shuts the server down.
 
-```bash
-make              # Standard build (-O2 optimization)
-make debug        # Debug build with symbols (-g -O0)
-make release      # Release build with optimizations (-O3)
-make clean        # Remove build artifacts
-make install-deps # Install all dependencies
-```
+Because a worker stays with its connection until it closes, the number of workers is the number of
+connections Carbon serves at once. Idle keep-alive, WebSocket and HTTP/2 connections each hold a
+worker. Additional connections wait in the queue. When the queue is full, plain HTTP connections
+receive `503 Service Unavailable` and are closed; HTTPS connections are closed without a response.
 
-### Docker Deployment
+### Startup sequence
 
-Carbon includes full Docker support for containerized deployment:
+`main()` in `src/server.c` runs these steps in order. A failure in any step marked *fatal* ends the
+process with a non-zero exit status.
 
-#### Using Docker Compose (Recommended)
+1. `init_config()` sets the built-in defaults.
+2. `load_config()` reads the configuration file. If the file cannot be opened, the defaults are kept
+   and `Using default configuration.` is printed.
+3. Port numbers are checked (1–65535). *Fatal.*
+4. `log_init()` opens the log file, creating its directory if needed.
+5. `SIGPIPE` is ignored; `SIGINT` and `SIGTERM` handlers are installed.
+6. `resolve_web_root()` resolves `www_path` with `realpath()` and opens it as a directory file
+   descriptor. *Fatal* if the path does not exist or is not a directory.
+7. The per-IP rate limit is computed (see [Rate limiting](#rate-limiting)).
+8. The file cache is initialised.
+9. If `use_https` is set, the TLS context is created and the certificate and key are loaded.
+   *Fatal* on any error.
+10. The HTTP listener, and the HTTPS listener if enabled, are bound. Binding happens before workers
+    start, so a port conflict fails immediately. *Fatal.*
+11. The worker pool and listener threads start.
 
-```bash
-# Start the server
-docker-compose up -d
+### Shutdown
 
-# View logs
-docker-compose logs -f
+On `SIGINT` or `SIGTERM`, the signal handler clears a flag. The listeners stop within one poll
+interval, and `shutdown_server()` then:
 
-# Stop the server
-docker-compose down
-```
+1. marks the queue as shutting down, which wakes idle workers;
+2. calls `shutdown(2)` on the socket each busy worker is serving, so workers blocked in a read
+   return at once instead of waiting for a timeout;
+3. joins all workers, then closes the listening sockets, unmaps the cache and frees the TLS context.
 
-#### Manual Docker Build
+Because of step 2, open connections are cut off: HTTP/2 clients do not receive `GOAWAY`, and
+WebSocket clients usually do not receive a close frame.
 
-```bash
-# Build the image
-docker build -t carbon-server .
+### Timeouts
 
-# Run the container
-docker run -d \
-  --name carbon \
-  -p 8080:8080 \
-  -p 8443:8443 \
-  -e PORT=8080 \
-  -e USE_HTTPS=false \
-  -e ENABLE_HTTP2=false \
-  -e ENABLE_WEBSOCKET=false \
-  -e MAX_THREADS=4 \
-  carbon-server
-```
+| Constant                     | Value | Applies to                                                  |
+| ---------------------------- | ----- | ----------------------------------------------------------- |
+| `TLS_HANDSHAKE_TIMEOUT_SEC`  | 10 s  | Completing the TLS handshake                                |
+| `KEEP_ALIVE_TIMEOUT_SEC`     | 5 s   | Waiting for the next request on a keep-alive connection     |
+| `REQUEST_HEADER_TIMEOUT_SEC` | 10 s  | Delivering a complete header block once it has started      |
+| `SEND_TIMEOUT_SEC`           | 30 s  | A single blocked write to a slow client                     |
+| `HTTP2_IDLE_TIMEOUT_SEC`     | 30 s  | An HTTP/2 connection with no activity (then `GOAWAY`)       |
+| `WS_PING_INTERVAL_SEC`       | 30 s  | Silence on a WebSocket before the server sends a ping       |
+| `WS_MAX_MISSED_PINGS`        | 2     | Unanswered pings before a WebSocket is closed               |
 
-#### Using Pre-built Image
+### Limits
 
-```bash
-# Pull from Docker Hub
-docker pull azreyo/carbon:latest
+| Constant                | Value      | Meaning                                                   |
+| ----------------------- | ---------- | --------------------------------------------------------- |
+| `MAX_REQUEST_SIZE`      | 16 KiB     | Request line plus headers (larger: `431`)                 |
+| `MAX_URL_LENGTH`        | 2048       | Request target length (longer: `414`)                     |
+| `MAX_KEEP_ALIVE_REQUESTS` | 100      | Requests per HTTP/1.1 connection                          |
+| `WORKER_QUEUE_SIZE`     | 2048       | Accepted connections waiting for a worker                 |
+| `MAX_THREAD_POOL_SIZE`  | 64         | Upper bound for `max_threads`                             |
+| `SOCKET_BACKLOG`        | 256        | `listen(2)` backlog                                       |
+| `MAX_MMAP_FILE_SIZE`    | 10 MiB     | Largest file kept in the file cache                       |
+| `MAX_MMAP_CACHE_SIZE`   | 100        | Number of files in the file cache                         |
+| `MIN_COMPRESS_SIZE`     | 1024 bytes | Smallest file that is gzip-compressed                     |
+| `WS_MAX_FRAME_PAYLOAD`  | 1 MiB      | Largest WebSocket frame payload accepted from a client    |
 
-# Run the container
-docker run -d -p 8080:8080 azreyo/carbon:latest
-```
+### Socket options
 
-#### Docker Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `SERVER_NAME` | 0.0.0.0 | Server hostname or IP |
-| `PORT` | 8080 | Server port |
-| `USE_HTTPS` | false | Enable HTTPS |
-| `ENABLE_HTTP2` | false | Enable HTTP/2 |
-| `ENABLE_WEBSOCKET` | false | Enable WebSocket |
-| `MAX_THREADS` | 4 | Worker threads |
-| `VERBOSE` | true | Verbose logging |
-
-#### Docker Volumes
-
-Mount volumes for persistent data:
-
-```bash
-docker run -d \
-  -v /path/to/www:/app/www \
-  -v /path/to/ssl:/app/ssl \
-  -v /path/to/logs:/app/log \
-  -p 8080:8080 \
-  azreyo/carbon:latest
-```
-
-### Production Setup
-
-For production environments:
-
-1. **Use Let's Encrypt certificates** (see [LETSENCRYPT_SETUP.md](LETSENCRYPT_SETUP.md))
-2. **Configure firewall rules**:
-   ```bash
-   sudo ufw allow 80/tcp
-   sudo ufw allow 443/tcp
-   sudo ufw enable
-   ```
-3. **Set up as systemd service**:
-   ```bash
-   sudo cp carbon.service /etc/systemd/system/
-   sudo systemctl enable carbon
-   sudo systemctl start carbon
-   ```
-4. **Configure log rotation** (see [Logging](#logging) section)
+Listening sockets use `SO_REUSEADDR`, `TCP_DEFER_ACCEPT` and `TCP_FASTOPEN` (queue length 128)
+where the platform supports them, and bind to all IPv4 addresses (`INADDR_ANY`). `server_name` does
+not restrict which address is bound. Client sockets use `TCP_NODELAY` and `SO_KEEPALIVE`.
 
 ---
 
-## Configuration Reference
+## 3. Configuration
 
-### Configuration File Format
+### Loading
 
-Carbon uses a Linux-style configuration file (`server.conf`) with `key = value` pairs. Lines starting with `#` are comments.
+Carbon reads the file named by its first argument, or `server.conf` in the current working
+directory:
 
-### Configuration Options
+```sh
+./server                      # ./server.conf
+./server /etc/carbon/server.conf
+```
 
-#### Network Settings
+Relative paths inside the file (`www_path`, `log_file`, `ssl_cert_path`, `ssl_key_path`) are
+resolved against the working directory, not the directory containing the configuration file.
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `port` | integer | 8080 | HTTP/HTTPS port to listen on |
-| `use_https` | boolean | false | Enable HTTPS |
-| `server_name` | string | 127.0.0.1 | Server hostname or IP |
+Each recognised key is echoed to standard output as it is read, for example
+`load_config: port = 8080`.
 
-#### Protocol Settings
+### Syntax
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `enable_http2` | boolean | false | Enable HTTP/2 (requires HTTPS) |
-| `enable_websocket` | boolean | false | Enable WebSocket support |
+- One `key = value` pair per line. If a line has no `=`, the first space separates key and value.
+- Lines are limited to 511 characters.
+- Lines whose first non-blank character is `#` or `;` are comments. Comments cannot follow a value
+  on the same line.
+- Keys are case-insensitive. Leading and trailing whitespace is ignored.
+- A value wrapped in matching single or double quotes has the quotes removed.
+- Unknown keys produce a warning and are ignored. If a key appears twice, the later value wins.
+- String values are limited to 255 characters and are truncated beyond that.
+- Integers are parsed with `strtol`; a non-numeric value becomes `0`.
+- Booleans are true for `true`, `yes`, `on` or `1` (case-insensitive). **Any other value is false.**
 
-#### Performance Settings
+### Keys
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `max_threads` | integer | 0 | Number of worker threads (0 = 2 per CPU core, max 64) |
-| `max_connections` | integer | 1024 | Maximum concurrent connections |
+| Key                | Type    | Default             | Description                                    |
+| ------------------ | ------- | ------------------- | ---------------------------------------------- |
+| `port`             | integer | `8080`              | Plain HTTP port                                |
+| `https_port`       | integer | `443`               | HTTPS port (only bound when `use_https` is set) |
+| `use_https`        | boolean | `false`             | Start the HTTPS listener and redirect HTTP to it |
+| `enable_http2`     | boolean | `false`             | Offer `h2` via ALPN. Requires `use_https`      |
+| `enable_websocket` | boolean | `false`             | Accept WebSocket upgrades                      |
+| `server_name`      | string  | `127.0.0.1`         | Host used in the HTTPS redirect `Location`     |
+| `max_threads`      | integer | `0`                 | Worker threads; `0` or negative means automatic |
+| `max_connections`  | integer | `1024`              | Input to the rate-limit calculation            |
+| `www_path`         | string  | `www`               | Web root directory                             |
+| `log_file`         | string  | `log/server.log`    | Log file                                       |
+| `log_mode`         | string  | `classic`           | `off`, `classic`, `debug` or `advanced`        |
+| `verbose`          | boolean | –                   | Legacy: `true` sets `log_mode = classic`, `false` sets `off` |
+| `ssl_cert_path`    | string  | `ssl/cert/cert.pem` | PEM certificate, optionally followed by the chain |
+| `ssl_key_path`     | string  | `ssl/key/key.key`   | PEM private key                                |
+| `running`          | boolean | `true`              | If `false`, the server exits immediately with a failure status |
 
-#### Path Settings
+Notes:
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `www_path` | string | www | Web root directory |
-| `ssl_cert_path` | string | ssl/cert/cert.pem | Path to SSL certificate |
-| `ssl_key_path` | string | ssl/key/key.key | Path to SSL private key |
+- **`max_threads`**: automatic sizing uses two threads per online CPU (eight if the CPU count is
+  unavailable). Any value is capped at 64.
+- **`max_connections`** does not cap the number of open connections. It is only used when sizing the
+  per-IP rate limit. Concurrency is bounded by `max_threads`.
+- **`server_name`**: the shipped `server.conf` sets the placeholder `Your_domain/IP`, which produces
+  a warning at startup. Set it to the host name clients use if `use_https` is enabled.
+- **`log_mode`** also accepts `0` (off) and `1`, `true` or `yes` (classic). Unrecognised values fall
+  back to `classic`.
 
-#### Logging Settings
+### Validation
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `log_file` | string | log/server.log | Path to log file |
-| `log_mode` | string | classic | `off`, `classic`, `debug` or `advanced` |
-| `verbose` | boolean | - | Legacy alias: true = classic, false = off |
-| `running` | boolean | true | Server running state |
+These checks run after the whole file has been read, so keys may appear in any order:
 
-### Boolean Value Formats
+| Condition                                             | Result                            |
+| ----------------------------------------------------- | --------------------------------- |
+| `enable_http2 = true` without `use_https = true`      | Error, exit                       |
+| `port` or `https_port` outside 1–65535                | `Invalid port configuration`, exit |
+| `www_path` missing or not a directory                 | Error, exit                       |
+| `use_https = true` and the certificate or key cannot be loaded, or they do not match | Error, exit |
+| `running = false`                                     | Exit (checked while parsing)      |
 
-Boolean options accept multiple formats:
-- **True**: `true`, `yes`, `on`, `1`
-- **False**: `false`, `no`, `off`, `0`
-
-Values can be quoted with single or double quotes.
-
-### Example Configuration
+### Example
 
 ```conf
-# Carbon Web Server Configuration File
-# Lines starting with # are comments
-
-# Server running state
-running = true
-
-# ---Network configuration---
-# Server listening port
+# Network
 port = 8080
-# Enable HTTPS (requires valid certificates)
-use_https = false
-# Enable HTTP/2 support (requires HTTPS)
-enable_http2 = false
-# Enable WebSocket support
-enable_websocket = false
-# Server name or IP address
-server_name = Your_domain/IP
+use_https = true
+https_port = 8443
+enable_http2 = true
+enable_websocket = true
+server_name = example.com
 
-# ---Performance configuration---
-# Number of worker threads (0 = automatic: 2 per CPU core, max 64)
+# Performance
 max_threads = 0
 max_connections = 1024
 
-# ---Path configuration---
-# Log file location
-log_file = log/server.log
-# Log mode: off, classic, debug, advanced
-log_mode = classic
-# Path to www directory
+# Paths
 www_path = www
-# Path to public SSL certificate
+log_file = log/server.log
+log_mode = classic
 ssl_cert_path = ssl/cert/cert.pem
-# Path to private SSL key
 ssl_key_path = ssl/key/key.key
 ```
 
 ---
 
-## API Reference
-
-### Configuration API
-> ⚠️ Work in progress
-
-#### `parse_config(const char *filename, server_config_t *config)`
-
-Parse configuration file and populate config structure.
-
-**Parameters:**
-- `filename`: Path to configuration file
-- `config`: Pointer to server_config_t structure
-
-**Returns:** 0 on success, -1 on error
-
-**Example:**
-```c
-server_config_t config;
-if (parse_config("server.conf", &config) != 0) {
-    fprintf(stderr, "Failed to parse configuration\n");
-    return 1;
-}
-```
-
-#### `parse_boolean(const char *value)`
-
-Parse boolean value from configuration.
-
-**Parameters:**
-- `value`: String value to parse
-
-**Returns:** 1 for true, 0 for false
-
-**Accepted Values:**
-- True: "true", "yes", "on", "1"
-- False: "false", "no", "off", "0"
-
-### HTTP/2 API
-
-#### `http2_session_init(http2_session_t *session, int socket_fd, SSL *ssl, uint32_t client_ip)`
-
-Initialize HTTP/2 session.
-
-**Parameters:**
-- `session`: Pointer to http2_session_t structure
-- `socket_fd`: Socket file descriptor (must be non-blocking)
-- `ssl`: SSL connection (or NULL for plain HTTP)
-- `client_ip`: IPv4 address of the peer (network byte order), used for rate limiting
-
-**Returns:** 0 on success, -1 on error
-
-#### `http2_handle_connection(http2_session_t *session, volatile sig_atomic_t *running)`
-
-Runs the HTTP/2 connection to completion: polls the socket, serves requests and
-returns when the peer closes, an error occurs, the 30s idle timeout expires
-(after a GOAWAY) or `*running` becomes 0.
-
-**Parameters:**
-- `session`: Pointer to initialized http2_session_t
-- `running`: Flag cleared on shutdown
-
-#### `http2_session_cleanup(http2_session_t *session)`
-
-Clean up HTTP/2 session resources.
-
-**Parameters:**
-- `session`: Pointer to http2_session_t to clean up
-
-### WebSocket API
-
-#### `ws_handle_handshake(int socket_fd, SSL *ssl, const char *request)`
-
-Handle WebSocket upgrade handshake.
-
-**Parameters:**
-- `socket_fd`: Socket file descriptor
-- `ssl`: SSL connection (or NULL for plain WS)
-- `request`: HTTP upgrade request
-
-**Returns:** 0 on success, -1 on error
-
-#### `ws_parse_frame(const uint8_t *data, size_t len, ws_frame_header_t *header, uint8_t **payload)`
-
-Parse one WebSocket frame from buffered data.
-
-**Parameters:**
-- `data`: Raw frame data
-- `len`: Length of data
-- `header`: Pointer to ws_frame_header_t structure to populate
-- `payload`: Receives a malloc'd, unmasked copy of the payload (NULL when empty); the caller frees it
-
-**Returns:** Number of bytes consumed, 0 if the frame is incomplete (read more data), -1 if malformed
-
-#### `ws_send_frame(ws_connection_t *conn, uint8_t opcode, const uint8_t *payload, size_t payload_len)`
-
-Send a complete WebSocket frame of any size to the client (handles partial writes).
-`ws_send_frame_ex` additionally takes a `fin` flag for fragmented messages;
-`ws_send_ping`, `ws_send_pong` and `ws_send_close` are convenience wrappers.
-
-**Parameters:**
-- `conn`: WebSocket connection context
-- `opcode`: Frame opcode (WS_OPCODE_TEXT, WS_OPCODE_BINARY, etc.)
-- `payload`: Frame payload data
-- `payload_len`: Length of payload
-
-**Returns:** 0 on success, -1 on error
-
-**Opcodes:**
-- `WS_OPCODE_CONTINUATION` (0x0): Continuation frame
-- `WS_OPCODE_TEXT` (0x1): Text frame
-- `WS_OPCODE_BINARY` (0x2): Binary frame
-- `WS_OPCODE_CLOSE` (0x8): Close frame
-- `WS_OPCODE_PING` (0x9): Ping frame
-- `WS_OPCODE_PONG` (0xA): Pong frame
-
----
-
-## HTTP/2 Implementation
-
-### Protocol Features
-
-Carbon's HTTP/2 implementation includes:
-
-- **ALPN Negotiation**: Automatic protocol selection during TLS handshake
-- **Binary Framing**: Efficient binary protocol implementation
-- **Stream Multiplexing**: Multiple concurrent requests over single connection
-- **HPACK Compression**: Header compression for reduced bandwidth
-- **Server Push**: Proactive resource delivery (configurable)
-- **Flow Control**: Per-stream and connection-level flow control
-- **Priority**: Stream prioritization support
-
-### HTTP/2 Connection Flow
-
-1. **TLS Handshake**: Client and server negotiate TLS connection
-2. **ALPN Negotiation**: Server advertises "h2" protocol support
-3. **Connection Preface**: Client sends HTTP/2 connection preface
-4. **Settings Exchange**: Both sides exchange SETTINGS frames
-5. **Stream Creation**: Client opens streams with HEADERS frames
-6. **Data Transfer**: DATA frames carry request/response bodies
-7. **Stream Closure**: Streams closed with END_STREAM flag
-
-### Configuration
-
-Enable HTTP/2 in `server.conf`:
-
-```conf
-use_https = true
-enable_http2 = true
-https_port = 443
-```
-
-**Note**: HTTP/2 requires HTTPS and valid SSL certificates.
-
-### Testing HTTP/2
-
-```bash
-# Test with curl
-curl -v --http2 -k https://localhost:443/
-
-# Verify ALPN negotiation
-openssl s_client -connect localhost:443 -alpn h2 < /dev/null 2>&1 | grep "ALPN"
-
-# Load testing with h2load
-h2load -n 10000 -c 100 -m 10 https://localhost:443/
-
-# Browser DevTools
-# Open Chrome DevTools → Network → Protocol column should show "h2"
-```
-
-### Performance Tuning
-
-Optimize HTTP/2 performance:
-
-```conf
-# Increase worker threads for concurrent streams
-max_threads = 16
-
-# Adjust keep-alive for persistent connections
-keep_alive_timeout = 120
-
-# Increase max connections
-max_connections = 5000
-```
-
-### Common Issues
-
-**Issue**: HTTP/2 not negotiated, falling back to HTTP/1.1
-- **Solution**: Ensure HTTPS is enabled and SSL certificates are valid
-- **Check**: `openssl s_client -connect host:443 -alpn h2`
-
-**Issue**: Slow HTTP/2 performance
-- **Solution**: Increase `max_threads` in configuration
-- **Check**: Monitor CPU usage and adjust accordingly
-
----
-
-## WebSocket Implementation
-
-### Protocol Features
-
-Carbon implements RFC 6455 WebSocket protocol:
-
-- **Frame Types**: Text, binary, ping, pong, close frames
-- **Masking**: Proper client-to-server masking validation
-- **Fragmentation**: Support for fragmented messages
-- **UTF-8 Validation**: Text frames validated for UTF-8 encoding
-- **Secure WebSocket**: wss:// over TLS support
-- **Control Frames**: Ping/pong for connection health checks
-
-### WebSocket Handshake
-
-1. **HTTP Upgrade**: Client sends HTTP upgrade request
-2. **Key Exchange**: Server validates Sec-WebSocket-Key
-3. **Accept Response**: Server sends Sec-WebSocket-Accept
-4. **Protocol Switch**: Connection switches to WebSocket protocol
-5. **Frame Exchange**: Binary frame-based communication begins
-
-### Server-Side Implementation
-
-```c
-// Check for WebSocket upgrade
-if (is_websocket_upgrade(request)) {
-    // Perform handshake
-    if (ws_handle_handshake(socket_fd, ssl, request) == 0) {
-        // Create WebSocket connection
-        ws_connection_t ws_conn = {
-            .socket_fd = socket_fd,
-            .ssl = ssl,
-            .is_ssl = (ssl != NULL)
-        };
-        
-        // Handle WebSocket frames
-        handle_websocket(&ws_conn);
-    }
-}
-```
-
-### Client-Side Example (JavaScript)
-
-```javascript
-// Create WebSocket connection
-const ws = new WebSocket('wss://example.com');
-
-// Connection opened
-ws.onopen = () => {
-    console.log('Connected');
-    ws.send('Hello Server!');
-};
-
-// Receive messages
-ws.onmessage = (event) => {
-    console.log('Received:', event.data);
-};
-
-// Handle errors
-ws.onerror = (error) => {
-    console.error('WebSocket error:', error);
-};
-
-// Connection closed
-ws.onclose = (event) => {
-    console.log('Disconnected:', event.code, event.reason);
-};
-```
-
-### Frame Structure
-
-WebSocket frames follow this structure:
+## 4. HTTP/1.1 request handling
+
+### Parsing
+
+- The request line must be `METHOD SP target SP HTTP/1.x`. The method must be 1–7 letters.
+  Anything else is answered with `400` and the connection is closed.
+- Versions other than `HTTP/1.0` to `HTTP/1.9` receive `505`.
+- Empty lines before the request line are skipped.
+- HTTP/1.1 connections are persistent unless the client sends `Connection: close`. HTTP/1.0
+  connections are closed after one response unless the client sends `Connection: keep-alive`.
+- Pipelined requests are kept in a per-connection buffer and served in order.
+- Responses always use `HTTP/1.1` in the status line.
+
+### Order of checks
+
+For each request, the first matching rule decides the response:
+
+1. **WebSocket upgrade**, if `enable_websocket` is set and the request has `Connection: upgrade` and
+   `Upgrade: websocket`. See [WebSocket](#7-websocket).
+2. **Method** other than `GET` or `HEAD`: `405` with `Allow: GET, HEAD`; the connection is closed.
+3. **Request body** (`Content-Length` greater than zero, or any `Transfer-Encoding`): `400`; the
+   connection is closed. Bodies are never read.
+4. **HTTPS redirect**, if `use_https` is set and the request arrived on the plain HTTP port.
+5. **Rate limit** exceeded: `429` with `Retry-After: 60`; the connection is closed.
+6. **Static file**.
+
+### Path mapping
+
+The request target is normalised by `sanitize_url()` before it is used:
+
+- An absolute-form target (`http://host/path`) is reduced to its path.
+- The query string and fragment are removed.
+- Repeated slashes are collapsed.
+- `%XX` escapes are decoded. A target is rejected if an escape decodes to `.`, `/`, `\`, a control
+  character or a non-ASCII byte, or if the escape is malformed.
+- A target is rejected if it contains a `.` or `..` path segment, three or more consecutive dots,
+  a raw backslash, a control character, a non-ASCII byte, or more than 20 slashes.
+- Other characters outside `A–Z a–z 0–9 - _ . ~` are removed silently. A request for `/a+b.html`
+  therefore looks up `/ab.html`. Use percent-encoding for such characters.
+
+A rejected target is answered with `403` and logged under the `SECURITY` category.
+
+The normalised path is then opened relative to the web root:
+
+- `/` maps to `/index.html`. No other directory index is served: a request for a directory,
+  including `/docs/`, returns `403`. There are no directory listings.
+- The file is opened with `openat2()` and `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, relative to a
+  file descriptor for the web root. Symbolic links inside the web root are followed. A link that
+  resolves outside the web root is refused by the kernel.
+- If `openat2()` is unavailable (built without `<linux/openat2.h>`, or the kernel returns
+  `ENOSYS`), Carbon uses `openat()` and checks the `realpath()` of the file against the web root
+  instead.
+- Only regular files are served.
+
+| Condition                                  | Status |
+| ------------------------------------------ | ------ |
+| `EACCES`, `EPERM`, `ELOOP`, `EXDEV`        | `403`  |
+| Path is a directory                        | `403`  |
+| `ENOENT`, `ENOTDIR`, or not a regular file | `404`  |
+| `ENAMETOOLONG`, or path too long           | `414`  |
+| Any other error                            | `500`  |
+
+### MIME types
+
+The extension is matched case-insensitively against a built-in table:
+
+| Extensions                  | Content-Type                              |
+| --------------------------- | ----------------------------------------- |
+| `html`, `htm`               | `text/html; charset=utf-8`                |
+| `css`                       | `text/css; charset=utf-8`                 |
+| `js`, `mjs`                 | `application/javascript; charset=utf-8`   |
+| `json`                      | `application/json; charset=utf-8`         |
+| `txt`                       | `text/plain; charset=utf-8`               |
+| `xml`                       | `application/xml`                         |
+| `svg`                       | `image/svg+xml`                           |
+| `png`, `jpg`, `jpeg`, `gif`, `webp`, `avif`, `ico` | `image/*` (`ico` is `image/x-icon`) |
+| `woff`, `woff2`, `ttf`, `otf` | `font/*`                                |
+| `pdf`, `wasm`, `zip`, `gz`  | `application/pdf`, `application/wasm`, `application/zip`, `application/gzip` |
+| `mp4`, `webm`, `mp3`        | `video/mp4`, `video/webm`, `audio/mpeg`   |
+
+Other files are identified by libmagic. Because libmagic is not thread-safe, these lookups are
+serialised. If libmagic cannot be loaded, the type is `application/octet-stream`.
+
+### Response headers
+
+A successful response carries:
 
 ```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-------+-+-------------+-------------------------------+
-|F|R|R|R| opcode|M| Payload len |    Extended payload length    |
-|I|S|S|S|  (4)  |A|     (7)     |             (16/64)           |
-|N|V|V|V|       |S|             |   (if payload len==126/127)   |
-| |1|2|3|       |K|             |                               |
-+-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
-|     Extended payload length continued, if payload len == 127  |
-+ - - - - - - - - - - - - - - - +-------------------------------+
-|                               |Masking-key, if MASK set to 1  |
-+-------------------------------+-------------------------------+
-| Masking-key (continued)       |          Payload Data         |
-+-------------------------------- - - - - - - - - - - - - - - - +
-:                     Payload Data continued ...                :
-+ - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - +
-|                     Payload Data continued ...                |
-+---------------------------------------------------------------+
-```
-
-### Configuration
-
-Enable WebSocket in `server.conf`:
-
-```conf
-enable_websocket = true
-```
-
-WebSocket works over both HTTP and HTTPS ports.
-
-### Testing WebSocket
-
-```bash
-# Install wscat
-npm install -g wscat
-
-# Test WebSocket connection
-wscat -c ws://localhost:8080
-
-# Test secure WebSocket
-wscat -c wss://localhost:443 --no-check
-
-# Send message
-> Hello Server
-
-# Server echoes back
-< Hello Server
-```
-
-### Common Issues
-
-**Issue**: WebSocket connection fails with 400 Bad Request
-- **Solution**: Ensure Upgrade and Connection headers are present
-- **Check**: Request must include `Upgrade: websocket` and `Connection: Upgrade`
-
-**Issue**: Connection closes immediately
-- **Solution**: Check for proper masking in client frames
-- **Debug**: Enable verbose logging to see frame details
-
----
-
-## Security Features
-
-### SSL/TLS Encryption
-
-Carbon uses OpenSSL for SSL/TLS encryption:
-
-- **Protocol Support**: TLS 1.2 and TLS 1.3
-- **Cipher Suites**: Modern, secure ciphers only
-- **Perfect Forward Secrecy**: ECDHE key exchange
-- **ALPN Support**: Protocol negotiation for HTTP/2
-
-### Security Headers
-
-Automatically added security headers:
-
-```
+HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Content-Length: 1234
+ETag: "4d2-6745c0a1"
+Last-Modified: Wed, 27 Nov 2026 10:15:02 GMT
+Cache-Control: public, max-age=86400
+Content-Encoding: gzip                      (only when compressed)
+Vary: Accept-Encoding                       (only for compressible types)
+Connection: keep-alive
+Keep-Alive: timeout=5, max=100
 X-Content-Type-Options: nosniff
-X-Frame-Options: SAMEORIGIN
-X-XSS-Protection: 1; mode=block
-Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self' 'unsafe-inline';
+X-Frame-Options: DENY
+Referrer-Policy: strict-origin-when-cross-origin
+Permissions-Policy: geolocation=(), microphone=(), camera=()
+Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'
+  https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self';
+  img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self';
+Strict-Transport-Security: max-age=31536000; includeSubDomains
 ```
 
-### Rate Limiting
+(The `Content-Security-Policy` value is sent on a single line.)
 
-Dynamic per-IP rate limiting prevents abuse:
+- The `ETag` is the file size and modification time in hexadecimal, so it changes whenever either
+  changes.
+- The security headers are fixed in the `SECURITY_HEADERS` macro in `src/server.c`. They are sent
+  on `200` responses and on error and redirect responses, but not on `304` or on the `101`
+  WebSocket handshake. `Strict-Transport-Security` is sent on plain HTTP responses too; browsers
+  ignore it there.
+- No `Server` or `Date` header is sent on HTTP/1.1 responses.
 
-- **Default**: 500 requests per IP per minute (CPU-based adaptive)
-- **Algorithm**: Dynamic calculation based on CPU cores
-- **Window**: 60-second rolling window
-- **Response**: HTTP 429 Too Many Requests when exceeded
-- **Memory Efficient**: Per-IP tracking with automatic cleanup
+Error, redirect and rate-limit responses have a short `text/plain` body such as `404 Not Found`.
 
-### Input Sanitization
+### Conditional requests
 
-Protection against common attacks:
+If the request carries `If-None-Match` and its value contains the file's current `ETag` (or is
+`*`), Carbon answers `304 Not Modified` with `ETag`, `Last-Modified`, `Cache-Control` and the
+connection headers, and no body. `If-Modified-Since` is ignored. Range requests are not supported;
+`Range` headers are ignored and the full file is sent.
 
-- **Path Traversal**: Validates and sanitizes file paths
-- **Directory Escapes**: Blocks `..` sequences
-- **Null Bytes**: Rejects null bytes in requests
-- **Buffer Overflows**: Bounds checking on all buffers
-- **Header Validation**: Strict HTTP header parsing
-- **URL Encoding**: Proper URL decoding and validation
+### File cache
 
-### Memory Safety
+Files from 1 byte to 10 MiB are mapped into memory with `mmap()` and kept in a cache of up to 100
+entries (`cache_acquire()` in `src/performance.c`).
 
-Memory management practices:
+- Every lookup compares the cached size and modification time with a fresh `fstat()` of the open
+  file. If either differs, the entry is replaced, so a changed file is never served from a stale
+  mapping.
+- Entries are reference-counted. When the cache is full, the least recently used entry with no
+  references is evicted. If every entry is in use, the file is served without caching.
+- Files over 10 MiB are never cached.
 
-- **Bounds Checking**: All buffer operations validated
-- **Leak Prevention**: Comprehensive resource cleanup
-- **Stack Protection**: -fstack-protector-strong enabled
-- **PIE/ASLR**: Position Independent Executable
-- **RELRO**: Full RELRO for GOT protection
-- **Format String Protection**: -Wformat-security enforcement
-- **Integer Overflow**: Careful size calculations and validation
+### Compression
 
-### Best Practices
+The body is gzip-compressed when all of these hold:
 
-1. **Use Strong Certificates**: Let's Encrypt or commercial CA
-2. **Keep Updated**: Regular security updates
-3. **Monitor Logs**: Watch for suspicious activity
-4. **Firewall Rules**: Restrict access to necessary ports
-5. **Reverse Proxy**: Consider Nginx/Apache frontend
-6. **Regular Audits**: Periodic security assessments
+- the client's `Accept-Encoding` contains `gzip`;
+- the MIME type starts with `text/` or contains `application/javascript`, `application/json`,
+  `application/xml`, `image/svg+xml` or `application/wasm`;
+- the file is in the file cache (so at most 10 MiB) and at least 1024 bytes;
+- the compressed body is at least 10% smaller than the original.
+
+The compressed body is stored with the cache entry, so each version of a file is compressed once.
+HTTP/2 responses are never compressed.
+
+### Sending
+
+- Cached files are sent from memory when the connection uses TLS, the body is compressed, or the
+  file is at most 64 KiB. On plain sockets the header and body go out in one `writev()`.
+- Other files on plain HTTP are sent with `sendfile()`.
+- Uncached files over TLS are read and written in 64 KiB chunks.
+
+### Status codes
+
+| Status | Sent when                                                       |
+| ------ | --------------------------------------------------------------- |
+| `200`  | File served                                                     |
+| `301`  | Plain HTTP request while `use_https` is enabled                 |
+| `304`  | `If-None-Match` matches the current `ETag`                      |
+| `400`  | Malformed request, request with a body, failed WebSocket handshake |
+| `403`  | Rejected path, directory, permission denied, symlink escape     |
+| `404`  | File not found                                                  |
+| `405`  | Method other than `GET` or `HEAD`                               |
+| `408`  | Header block not completed in time                              |
+| `414`  | Request target or resolved path too long                        |
+| `429`  | Per-IP rate limit exceeded                                      |
+| `431`  | Header block larger than 16 KiB                                 |
+| `500`  | Unexpected error opening the file                               |
+| `503`  | Worker queue full (plain HTTP only)                             |
+| `505`  | HTTP version other than 1.x                                     |
+
+### Rate limiting
+
+Each client IPv4 address may make a fixed number of requests per 60-second window. The window starts
+with the address's first request and resets 60 seconds later; it is not a sliding window. The
+limit is computed once at startup and logged:
+
+```
+limit = 100 × cpu_factor × ram_factor × conn_factor, clamped to 200–10000
+
+cpu_factor  = min(1 + cpu_cores / 4,            4)
+ram_factor  = min(1 + (ram_mb / 4096) × 2,      3)
+conn_factor = min(1 + max_connections / 2048,   2)
+```
+
+| Machine                                    | Limit per minute |
+| ------------------------------------------ | ---------------- |
+| 1 CPU, 1 GiB RAM, `max_connections = 1024` | 281              |
+| 4 CPUs, 8 GiB, `max_connections = 1024`    | 900              |
+| 12+ CPUs, 8+ GiB, `max_connections = 2048` | 2400 (maximum)   |
+
+What counts toward the limit:
+
+- every HTTP/1.1 request that reaches the static-file step;
+- every HTTP/2 stream.
+
+HTTPS redirects and WebSocket upgrades are not counted. State is kept in memory and lost on restart.
+
+### HTTPS redirect
+
+When `use_https` is enabled, every request on the plain HTTP port (except WebSocket upgrades) is
+answered with:
+
+```
+HTTP/1.1 301 Moved Permanently
+Location: https://<server_name>[:<https_port>]<path>
+```
+
+The port is omitted when `https_port` is 443. The `Host` header is not used, so `server_name` must
+be the name clients should be sent to. The query string is not preserved.
 
 ---
 
-## Performance Tuning
+## 5. TLS
 
-### Thread Pool Optimization
+| Setting                | Value                                                              |
+| ---------------------- | ------------------------------------------------------------------ |
+| Protocol versions      | TLS 1.2 and TLS 1.3                                                |
+| TLS 1.3 suites         | `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_GCM_SHA256` |
+| TLS 1.2 suites         | ECDHE with AES-GCM or ChaCha20-Poly1305 (ECDSA or RSA certificates); no CBC suites |
+| Key exchange groups    | X25519, P-256, P-384                                               |
+| Disabled               | TLS compression, renegotiation, session tickets                    |
+| Cipher order           | Server preference                                                  |
+| Handshake timeout      | 10 seconds                                                         |
 
-```conf
-# Adjust based on CPU cores
-max_threads = <number_of_cores * 2>
+The certificate file is loaded with `SSL_CTX_use_certificate_chain_file()`, so it may contain the
+server certificate followed by intermediate certificates. The key must be PEM and must match the
+certificate.
 
-# Example for 8-core system
-max_threads = 16
+A self-signed certificate for testing:
+
+```sh
+mkdir -p ssl/cert ssl/key
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout ssl/key/key.key -out ssl/cert/cert.pem -subj "/CN=localhost"
 ```
 
-### Connection Settings
-
-```conf
-# Increase for high-traffic sites
-max_connections = 10000
-```
-
-### Performance Features
-
-Carbon includes several performance optimizations:
-
-1. **Memory-Mapped File Caching**: Files up to 10MB are cached using mmap for fast access
-2. **Buffer Pooling**: Reusable buffer pool reduces memory allocation overhead
-3. **Zero-Copy Transfers**: Uses `sendfile()` for efficient file serving
-4. **Gzip Compression**: Dynamic compression for text-based content
-5. **CPU Affinity**: Thread-to-core pinning for better cache utilization
-6. **Dynamic Rate Limiting**: CPU-based adaptive rate limiting (default: 500 requests/minute)
-7. **Task Queue**: Lock-free queue design for worker thread distribution
-
-### System Limits
-
-Increase system limits for high concurrency:
-
-```bash
-# /etc/security/limits.conf
-* soft nofile 65536
-* hard nofile 65536
-
-# /etc/sysctl.conf
-net.core.somaxconn = 65536
-net.ipv4.tcp_max_syn_backlog = 65536
-net.ipv4.ip_local_port_range = 10000 65535
-```
-
-### Performance Constants
-
-The following performance constants are defined in the source code:
-
-- **SOCKET_SEND_BUFFER_SIZE**: 512KB
-- **SOCKET_RECV_BUFFER_SIZE**: 512KB
-- **SOCKET_BACKLOG**: 256 connections
-- **EPOLL_TIMEOUT**: 50ms for responsive polling
-- **FILE_BUFFER_SIZE**: 64KB for file operations
-- **MAX_MMAP_FILE_SIZE**: 10MB maximum file size for mmap caching
-- **WORKER_QUEUE_SIZE**: 2048 pending connections
-- **RATE_LIMIT_WINDOW**: 60 seconds
-
-### Benchmarking
-
-```bash
-# Apache Bench
-ab -n 10000 -c 100 https://localhost/
-
-# wrk
-wrk -t 12 -c 400 -d 30s https://localhost/
-
-# h2load (HTTP/2)
-h2load -n 100000 -c 100 -m 100 https://localhost/
-```
+For a public server, use a certificate from a trusted CA such as
+[Let's Encrypt](https://letsencrypt.org/) and point `ssl_cert_path` at the full chain.
 
 ---
 
-## Troubleshooting
+## 6. HTTP/2
 
-### Common Issues
+### Negotiation
 
-#### Server Won't Start
+HTTP/2 is only available over TLS. When `enable_http2` is set, the server registers an ALPN
+callback that selects `h2` if the client offers it and `http/1.1` otherwise. Cleartext HTTP/2
+(`h2c`, upgrade or prior knowledge) is not supported.
 
-**Symptom**: Server exits immediately after starting
+### Session settings
 
-**Solutions**:
-1. Check if port is already in use:
-   ```bash
-   sudo lsof -i :443
-   ```
-2. Verify SSL certificates exist:
-   ```bash
-   ls -la certs/
-   ```
-3. Check configuration syntax:
-   ```bash
-   grep -v '^#' server.conf | grep '='
-   ```
+| Setting                   | Value  |
+| ------------------------- | ------ |
+| `MAX_CONCURRENT_STREAMS`  | 100    |
+| `INITIAL_WINDOW_SIZE`     | 65535  |
+| `MAX_HEADER_LIST_SIZE`    | 16384  |
 
-#### High CPU Usage
+The session runs on the connection's worker thread with a non-blocking socket. After 30 seconds
+without activity the server sends `GOAWAY` and closes the connection.
 
-**Symptom**: Server consuming excessive CPU
+### Differences from HTTP/1.1
 
-**Solutions**:
-1. Increase thread pool size
-2. Enable keep-alive connections
-3. Check for infinite loops in logs
-4. Monitor with `top -H -p <pid>`
+HTTP/2 requests go through the same `sanitize_url()`, `open_static_file()`, `get_mime_type()` and
+`check_rate_limit()` functions, so path and rate-limit rules are identical. The responses differ:
 
-#### Memory Leaks
-
-**Symptom**: Memory usage continuously growing
-
-**Solutions**:
-1. Run with Valgrind:
-   ```bash
-   valgrind --leak-check=full ./server
-   ```
-2. Check error paths for missing `free()`
-3. Verify WebSocket connections are properly closed
-
-#### SSL Handshake Failures
-
-**Symptom**: Clients can't establish SSL connection
-
-**Solutions**:
-1. Verify certificate validity:
-   ```bash
-   openssl x509 -in certs/cert.pem -text -noout
-   ```
-2. Check certificate chain:
-   ```bash
-   openssl verify -CAfile ca.pem certs/cert.pem
-   ```
-3. Test SSL configuration:
-   ```bash
-   openssl s_client -connect localhost:443
-   ```
-
-### Debug Mode
-
-Enable debug mode for detailed logging:
-
-```bash
-make clean
-make debug
-./server
-```
-
-Debug mode includes:
-- Detailed request/response logging
-- Frame-level WebSocket logging
-- HTTP/2 stream tracking
-- Memory allocation tracking
-
-### Log Analysis
-
-Monitor logs in real-time:
-
-```bash
-tail -f log/server.log
-```
-
-Filter for errors:
-
-```bash
-grep ERROR log/server.log
-```
-
-Count requests by type:
-
-```bash
-grep "Request:" log/server.log | cut -d' ' -f4 | sort | uniq -c
-```
-
----
-
-## Development Guide
-
-### Building from Source
-
-```bash
-# Clone repository
-git clone https://github.com/Azreyo/Carbon.git
-cd Carbon
-
-# Install development dependencies
-sudo apt-get install -y build-essential libssl-dev libmagic-dev libnghttp2-dev zlib1g-dev pkg-config
-
-# Build
-make
-
-# Or use specific build type
-make debug    # Debug build with symbols
-make release  # Optimized release build
-```
-
-### Code Structure
-
-The Carbon server is organized into modular components:
-
-- **server.c**: Main server logic, epoll event loop, client handling
-- **server_config.c/h**: Configuration structure and defaults
-- **config_parser.c**: Configuration file parsing logic
-- **http2.c/h**: HTTP/2 protocol implementation (nghttp2 wrapper)
-- **websocket.c/h**: WebSocket protocol implementation (RFC 6455)
-- **performance.c/h**: Performance optimizations (mmap cache, buffer pool, task queue)
-
-#### Adding New Features
-
-1. **Define interface** in appropriate header file
-2. **Implement functionality** in corresponding .c file
-3. **Update Makefile** if adding new source files
-4. **Add configuration options** if needed
-5. **Update documentation**
-
-#### Example: Adding Custom Header
-
-```c
-// In server.c
-void add_custom_header(char *response, const char *name, const char *value) {
-    char header[256];
-    snprintf(header, sizeof(header), "%s: %s\r\n", name, value);
-    strcat(response, header);
-}
-
-// Usage
-add_custom_header(response, "X-Custom-Header", "CustomValue");
-```
-
-### Contributing Guidelines
-
-1. **Fork** the repository
-2. **Create feature branch**: `git checkout -b feature/NewFeature`
-3. **Follow code style**: 4-space indents, clear variable names
-4. **Add comments**: Document complex logic
-5. **Test thoroughly**: Ensure no regressions
-6. **Update docs**: Keep documentation current
-7. **Submit PR**: With clear description
-
-### Code Style
-
-```c
-// Function naming: lowercase with underscores
-int parse_request(const char *data, size_t len);
-
-// Constants: uppercase with underscores
-#define MAX_BUFFER_SIZE 4096
-
-// Structs: lowercase with _t suffix
-typedef struct {
-    int socket_fd;
-    SSL *ssl;
-} connection_t;
-
-// Error handling: always check return values
-if (parse_config("server.conf", &config) != 0) {
-    log_error("Failed to parse configuration");
-    return -1;
-}
-```
+- no gzip compression and no file cache: files are read from disk for each request;
+- no `If-None-Match` handling, so no `304`, and no `Last-Modified` header;
+- the response headers are `content-type`, `content-length`, `etag`, `cache-control`,
+  `x-content-type-options`, `x-frame-options`, `referrer-policy`, `strict-transport-security` and
+  `server: Carbon/2.0`; `Content-Security-Policy` and `Permissions-Policy` are not sent;
+- error responses have no body;
+- a `:path` longer than 2047 bytes is truncated.
 
 ### Testing
 
-```bash
-# Unit tests
-make test
+```sh
+curl -kI --http2 https://localhost:8443/
+openssl s_client -connect localhost:8443 -alpn h2 </dev/null 2>/dev/null | grep ALPN
+h2load -n 1000 -c 10 https://localhost:8443/
+```
 
-# Memory leak detection
-valgrind --leak-check=full ./server
+Load tests from a single machine will reach the per-IP rate limit.
 
-# Performance testing
-h2load -n 10000 -c 100 https://localhost/
+---
 
-# Security scanning
-nmap -sV -sC localhost
+## 7. WebSocket
+
+### Handshake
+
+With `enable_websocket = true`, a request is treated as a WebSocket upgrade when it has
+`Connection: upgrade` (the value may contain other tokens) and `Upgrade: websocket`. The upgrade
+succeeds when:
+
+- the method is `GET`;
+- `Sec-WebSocket-Key` is present;
+- `Sec-WebSocket-Version` is `13`.
+
+Otherwise the server answers `400` and closes the connection. On success it replies:
+
+```
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: <key>
+```
+
+Upgrades are accepted on any path and on both ports (`ws://` on the HTTP port, `wss://` on the HTTPS
+port over HTTP/1.1). They bypass the HTTPS redirect and the rate limit. `Origin` is not checked,
+and no subprotocols or extensions are negotiated. WebSocket over HTTP/2 (RFC 8441) is not supported.
+
+### Frames
+
+Incoming frames are buffered and parsed by `ws_parse_frame()`. A frame is rejected, and the
+connection closed with `1002`, if:
+
+- any RSV bit is set;
+- it is not masked (RFC 6455 requires clients to mask every frame);
+- it is a control frame that is fragmented or has more than 125 bytes of payload;
+- the opcode is not one of the six defined opcodes.
+
+A payload larger than 1 MiB (`WS_MAX_FRAME_PAYLOAD`) closes the connection with `1009`.
+
+### Echo behaviour
+
+| Received                    | Server action                                             |
+| --------------------------- | --------------------------------------------------------- |
+| Text, binary, continuation  | Sends the same frame back, with the same opcode and FIN bit |
+| Ping                        | Sends a pong with the same payload                        |
+| Pong                        | Ignored (any received data resets the idle counter)       |
+| Close                       | Replies with a close frame carrying the client's code     |
+
+An unfragmented text frame must be valid UTF-8, or the connection is closed with `1007`. Fragmented
+text messages are echoed without UTF-8 validation.
+
+### Idle connections
+
+If nothing is received for 30 seconds, the server sends a ping. After two unanswered pings, the
+next timeout closes the connection with `1001`, about 90 seconds after the last data.
+
+### Close codes sent by the server
+
+| Code   | Reason                                                   |
+| ------ | -------------------------------------------------------- |
+| `1000` | Normal closure (default)                                 |
+| `1001` | Client stopped answering pings, or server shutting down  |
+| `1002` | Protocol error                                           |
+| `1007` | Invalid UTF-8 in a text frame                            |
+| `1009` | Frame larger than 1 MiB                                  |
+| `1011` | Out of memory                                            |
+
+When the client sent a close frame with a valid code, that code is echoed back instead.
+
+### Testing
+
+`www/websocket-test.html` is a browser test client. From the command line:
+
+```sh
+npx wscat -c ws://localhost:8080/
+npx wscat -c wss://localhost:8443/ --no-check
+```
+
+From a browser console:
+
+```js
+const ws = new WebSocket("ws://localhost:8080/");
+ws.onmessage = (e) => console.log("echo:", e.data);
+ws.onopen = () => ws.send("hello");
 ```
 
 ---
 
-## Appendix
+## 8. Logging
 
-### Glossary
+### Modes
 
-- **ALPN**: Application-Layer Protocol Negotiation
-- **CSP**: Content Security Policy
-- **HPACK**: Header Compression for HTTP/2
-- **HSTS**: HTTP Strict Transport Security
-- **TLS**: Transport Layer Security
-- **WebSocket**: Full-duplex communication protocol
+| `log_mode` | Levels written                       | Extras                                |
+| ---------- | ------------------------------------ | ------------------------------------- |
+| `off`      | None                                 |                                       |
+| `classic`  | `ERROR`, `WARN`, `INFO`              |                                       |
+| `debug`    | adds `DEBUG`                         |                                       |
+| `advanced` | adds `TRACE`                         | Source file, line and function        |
 
-### References
+Log lines go to both standard output and the log file. Console output is coloured when standard
+output is a terminal.
 
-- [RFC 7540](https://tools.ietf.org/html/rfc7540) - HTTP/2 Specification
-- [RFC 6455](https://tools.ietf.org/html/rfc6455) - WebSocket Protocol
-- [RFC 5246](https://tools.ietf.org/html/rfc5246) - TLS 1.2
-- [RFC 8446](https://tools.ietf.org/html/rfc8446) - TLS 1.3
-- [OpenSSL Documentation](https://www.openssl.org/docs/)
-- [nghttp2 Documentation](https://nghttp2.org/documentation/)
+### Format
 
-### Support
+```
+[2026-11-27 10:15:02.481] [INFO ] [PID:4120] [TID:139912345] [HTTP] 192.0.2.10 "GET /index.html" 200
+```
 
-- **Issues**: [GitHub Issues](https://github.com/Azreyo/Carbon/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/Azreyo/Carbon/discussions)
-- **Security**: Report privately to maintainers
+Timestamps are local time with millisecond precision. In `advanced` mode the source location
+(`server.c:1503:handle_http1`) appears before the message.
+
+Categories: `GENERAL`, `SECURITY`, `NETWORK`, `HTTP`, `SSL`, `WEBSOCKET`, `CACHE`, `PERF`.
+
+Every HTTP/1.1 request produces one `INFO` line in the `HTTP` category with the client address,
+method, target and status. HTTP/2 requests are logged as
+`HTTP/2 <method> <file path> -> 200 (<bytes> bytes)`. Blocked paths are logged as `WARN` in the
+`SECURITY` category.
+
+### File and rotation
+
+- The log file stays open and is line-buffered.
+- If the log file's parent directory does not exist, it is created. Only one level is created, so
+  `log_file = logs/carbon/server.log` requires `logs/` to exist.
+- When the file reaches 100 MiB it is rotated: `server.log` becomes `server.log.1`, `.1` becomes
+  `.2`, and so on. Four rotated files are kept.
 
 ---
 
-<div align="center">
+## 9. Docker
 
-**Carbon HTTP Server Documentation**
+### Image
 
-Version 0.3.1| October 2025
+The `Dockerfile` builds in two stages on Alpine 3.19:
 
-[GitHub](https://github.com/Azreyo/Carbon) • [Issues](https://github.com/Azreyo/Carbon/issues) • [Contributing](CONTRIBUTING.md)
+1. The builder stage installs the toolchain and libraries and runs `make release`.
+2. The runtime stage installs only the shared libraries and `curl`, creates the user `carbon`
+   (UID and GID 1000), and copies the binary, `www/`, `server.conf` and `entrypoint.sh` into `/app`.
 
-</div>
+| Path                    | Purpose                                     |
+| ----------------------- | ------------------------------------------- |
+| `/app/server`           | Server binary                               |
+| `/app/server.conf`      | Configuration, generated at startup         |
+| `/app/www`              | Web root                                    |
+| `/app/log/server.log`   | Log file                                    |
+| `/app/ssl/cert`, `/app/ssl/key` | Certificate and key (mode `700`, owned by `carbon`) |
+
+The container runs as `carbon`, exposes ports 8080 and 8443, and has a health check that requests
+`http://localhost:$PORT/` every 30 seconds.
+
+`make release` uses `-march=native`, so the image is tuned for the CPU of the machine that built it.
+Build the image on, or for, the hardware it will run on.
+
+### Entrypoint
+
+`entrypoint.sh` runs on every start:
+
+1. Normalises `USE_HTTPS`, `ENABLE_HTTP2` and `ENABLE_WEBSOCKET` to `true` or `false`.
+2. Exits with an error if HTTP/2 is enabled without HTTPS.
+3. Writes `/app/server.conf` from the environment, unless `KEEP_CONFIG=true` and the file exists.
+4. If HTTPS is enabled, checks that the certificate and key exist and are readable.
+5. Prints a summary and runs `/app/server`.
+
+### Environment variables
+
+| Variable           | Config key         | Default                  |
+| ------------------ | ------------------ | ------------------------ |
+| `SERVER_NAME`      | `server_name`      | `0.0.0.0`                |
+| `PORT`             | `port`             | `8080`                   |
+| `HTTPS_PORT`       | `https_port`       | `8443`                   |
+| `USE_HTTPS`        | `use_https`        | `false`                  |
+| `ENABLE_HTTP2`     | `enable_http2`     | `false`                  |
+| `ENABLE_WEBSOCKET` | `enable_websocket` | `false`                  |
+| `MAX_THREADS`      | `max_threads`      | `0`                      |
+| `MAX_CONNECTIONS`  | `max_connections`  | `1024`                   |
+| `LOG_MODE`         | `log_mode`         | `classic`                |
+| `SSL_CERT_PATH`    | `ssl_cert_path`    | `/app/ssl/cert/cert.pem` |
+| `SSL_KEY_PATH`     | `ssl_key_path`     | `/app/ssl/key/key.key`   |
+| `KEEP_CONFIG`      | –                  | `false`                  |
+
+`www_path` and `log_file` are always `/app/www` and `/app/log/server.log` in the generated file.
+To change them, mount your own configuration and set `KEEP_CONFIG=true`.
+
+Set `SERVER_NAME` to the public host name when `USE_HTTPS` is enabled; the default `0.0.0.0` makes
+HTTPS redirects unusable.
+
+### Docker Compose
+
+`docker-compose.yml` builds the image and runs it with:
+
+- ports 8080 and 8443 published;
+- `./www` mounted read-only at `/app/www`;
+- a named volume `carbon-logs` at `/app/log`;
+- `MAX_THREADS=4`;
+- `read_only: true`, a 64 MB `tmpfs` at `/tmp`, `no-new-privileges` and all capabilities dropped.
+
+With `read_only: true`, the entrypoint cannot write `/app/server.conf`. Either mount a
+configuration file and set `KEEP_CONFIG=true`, or remove `read_only` if you want the file generated
+from the environment.
+
+### HTTPS in a container
+
+Mount the certificate and key, readable by UID 1000:
+
+```sh
+docker build -t carbon .
+docker run -d --name carbon \
+  -p 8080:8080 -p 8443:8443 \
+  -e USE_HTTPS=true -e ENABLE_HTTP2=true -e SERVER_NAME=example.com \
+  -v "$PWD/ssl/cert:/app/ssl/cert:ro" \
+  -v "$PWD/ssl/key:/app/ssl/key:ro" \
+  -v "$PWD/www:/app/www:ro" \
+  carbon
+```
+
+---
+
+## 10. Internal API
+
+These are the interfaces between source files. They are not a stable public API and may change
+with any commit.
+
+### `server_config.h`
+
+```c
+typedef enum { LOG_MODE_OFF, LOG_MODE_CLASSIC, LOG_MODE_DEBUG, LOG_MODE_ADVANCED } LogMode;
+
+typedef struct
+{
+    int port;
+    int https_port;
+    bool use_https;
+    char log_file[256];
+    int max_threads;
+    bool running;
+    bool automatic_startup;   // not set by any config key
+    char server_name[256];
+    LogMode log_mode;
+    bool enable_http2;
+    bool enable_websocket;
+    char www_path[256];
+    int max_connections;
+    char ssl_cert_path[256];
+    char ssl_key_path[256];
+} ServerConfig;
+
+void init_config(ServerConfig* config);
+int load_config(const char* filename, ServerConfig* config);
+```
+
+- `init_config()` fills in the defaults listed in [Keys](#keys).
+- `load_config()` applies the file on top of the current values. It returns `0` on success and `1`
+  if the file name is invalid or the file cannot be opened. It calls `exit()` when `running` is
+  false or when `enable_http2` is set without `use_https`.
+
+### `http_common.h`
+
+Helpers implemented in `server.c` and used by both the HTTP/1.1 and HTTP/2 code.
+
+```c
+char* sanitize_url(const char* url);
+void get_mime_type(const char* filepath, char* out, size_t out_len);
+int open_static_file(const char* sanitized_url, char* filepath, size_t filepath_len,
+                     struct stat* st, int* http_status);
+int check_rate_limit(uint32_t ip);
+int should_compress(const char* mime_type);
+int is_supported_method(const char* method);
+```
+
+| Function             | Behaviour                                                                 |
+| -------------------- | ------------------------------------------------------------------------- |
+| `sanitize_url`       | Returns a newly allocated normalised path, or `NULL` if the target is unsafe. The caller frees it. |
+| `get_mime_type`      | Writes the MIME type for `filepath` into `out`; always NUL-terminated.    |
+| `open_static_file`   | Opens the regular file for a sanitised path. Returns an fd and fills `filepath` and `st`, or returns `-1` and sets `*http_status` (403, 404, 414 or 500). |
+| `check_rate_limit`   | Counts a request for `ip` (IPv4, network byte order). Returns `1` if allowed, `0` if over the limit. |
+| `should_compress`    | Returns `1` for MIME types worth compressing.                            |
+| `is_supported_method`| Returns `1` for `GET` and `HEAD`.                                         |
+
+Security checks on paths live in these functions only; change them here and both protocols follow.
+
+### `performance.h`
+
+Task queue:
+
+```c
+void init_task_queue(task_queue_t* queue);
+bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https);
+connection_task_t* dequeue_task(task_queue_t* queue);
+void shutdown_task_queue(task_queue_t* queue);
+void destroy_task_queue(task_queue_t* queue);
+```
+
+- `enqueue_task()` returns `false` when the queue holds `WORKER_QUEUE_SIZE` tasks; the caller keeps
+  ownership of the socket.
+- `dequeue_task()` blocks until a task is available and returns `NULL` once the queue is shutting
+  down. The caller frees the returned task.
+- `shutdown_task_queue()` wakes every blocked `dequeue_task()` call.
+
+File cache:
+
+```c
+void init_mmap_cache(void);
+mmap_cache_entry_t* cache_acquire(const char* path, int fd, const struct stat* st,
+                                  const char* mime_type);
+void cache_release(mmap_cache_entry_t* entry);
+int cache_get_compressed(mmap_cache_entry_t* entry, const void** data, size_t* len);
+const void* cache_set_compressed(mmap_cache_entry_t* entry, void* data, size_t* len);
+void cleanup_mmap_cache(void);
+```
+
+- `cache_acquire()` returns an entry with a reference held, or `NULL` if the file is empty, larger
+  than 10 MiB, or every cache slot is in use. `st` must come from `fstat()` on `fd`. Release the
+  entry with `cache_release()` (passing `NULL` is allowed).
+- `cache_get_compressed()` returns `1` and sets `data` and `len` if a gzip body is stored.
+- `cache_set_compressed()` takes ownership of `data`. If another thread stored a body first, `data`
+  is freed and the existing body is returned. `*len` is updated to the size of the returned body.
+
+### `http2.h`
+
+```c
+int http2_session_init(http2_session_t* session, int client_socket, SSL* ssl, uint32_t client_ip);
+void http2_handle_connection(http2_session_t* session, volatile sig_atomic_t* running);
+void http2_session_cleanup(http2_session_t* session);
+int alpn_select_proto_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
+                         const unsigned char* in, unsigned int inlen, void* arg);
+```
+
+- `http2_session_init()` creates the nghttp2 server session and queues the initial `SETTINGS`.
+  Returns `0` on success, `-1` on error.
+- `http2_handle_connection()` serves the connection until the peer closes it, an error occurs, the
+  idle timeout expires or `*running` becomes `0`. The socket must be non-blocking.
+- `http2_session_cleanup()` frees the nghttp2 session. It does not close the socket or free `ssl`.
+- `alpn_select_proto_cb()` is the OpenSSL ALPN callback; it prefers `h2`.
+
+### `websocket.h`
+
+Constants: `WS_OPCODE_CONTINUATION` (0x0), `WS_OPCODE_TEXT` (0x1), `WS_OPCODE_BINARY` (0x2),
+`WS_OPCODE_CLOSE` (0x8), `WS_OPCODE_PING` (0x9), `WS_OPCODE_PONG` (0xA), `WS_MAX_FRAME_PAYLOAD`.
+
+```c
+int ws_handle_handshake(int client_socket, const char* request, char* response,
+                        size_t response_size);
+int ws_handle_handshake_ssl(const SSL* ssl, const char* request, char* response,
+                            size_t response_size);
+int ws_parse_frame(const uint8_t* data, size_t len, ws_frame_header_t* header, uint8_t** payload);
+int ws_create_frame(uint8_t* buffer, size_t buffer_size, uint8_t opcode, const uint8_t* payload,
+                    size_t payload_len);
+int ws_send_frame(const ws_connection_t* conn, uint8_t opcode, const uint8_t* payload,
+                  size_t payload_len);
+int ws_send_frame_ex(const ws_connection_t* conn, uint8_t opcode, bool fin,
+                     const uint8_t* payload, size_t payload_len);
+int ws_send_text(ws_connection_t* conn, const char* text);
+int ws_send_ping(ws_connection_t* conn);
+int ws_send_pong(ws_connection_t* conn, const uint8_t* payload, size_t payload_len);
+int ws_send_close(const ws_connection_t* conn, uint16_t status_code);
+char* ws_generate_accept_key(const char* client_key);
+bool ws_is_valid_utf8(const uint8_t* data, size_t len);
+```
+
+| Function                  | Behaviour                                                            |
+| ------------------------- | -------------------------------------------------------------------- |
+| `ws_handle_handshake`     | Validates the upgrade request and writes the `101` response into `response`. It does not write to the socket; `client_socket` is unused. Returns `0` or `-1`. |
+| `ws_handle_handshake_ssl` | Same as above; `ssl` is unused.                                      |
+| `ws_parse_frame`          | Parses one frame. Returns the bytes consumed, `0` if more data is needed, or `-1` if the frame is invalid. On success `*payload` is a newly allocated, unmasked copy (`NULL` when empty) that the caller frees. |
+| `ws_create_frame`         | Writes an unmasked frame into `buffer`. Returns its length, or `-1` if the buffer is too small. |
+| `ws_send_frame`, `ws_send_frame_ex` | Send a complete frame of any size, retrying partial writes. `_ex` sets the FIN bit explicitly. Return `0` or `-1`. |
+| `ws_send_text`, `ws_send_ping`, `ws_send_pong` | Wrappers around `ws_send_frame`.                    |
+| `ws_send_close`           | Sends a close frame with a 2-byte status code. The caller closes the socket. |
+| `ws_generate_accept_key`  | Returns the base64 SHA-1 accept value for a client key; the caller frees it. |
+| `ws_is_valid_utf8`        | Returns `true` if the buffer is valid UTF-8.                         |
+
+### `logging.h`
+
+```c
+void log_init(const LogConfig* config);
+void log_cleanup(void);
+void log_set_level(LogLevel level);
+void log_set_categories(LogCategory categories);
+void log_write(LogLevel level, LogCategory category, const char* file, int line,
+               const char* func, const char* fmt, ...);
+void log_event(const char* message);            // legacy wrapper
+void log_secure(LogLevel level, LogCategory category, const char* fmt, ...);
+void log_perf_start(const char* operation);
+void log_perf_end(const char* operation);
+void log_hexdump(const char* label, const void* data, size_t len);
+const char* log_level_to_string(LogLevel level);
+LogLevel log_level_from_string(const char* str);
+const char* log_mode_to_string(LogLevel level);
+```
+
+Use the macros rather than calling `log_write()` directly; they add the source location:
+
+```c
+LOG_ERROR(LOG_CAT_SSL, "Failed to load %s", path);
+LOG_WARN(LOG_CAT_SECURITY, "Blocked URL from %s", ip);
+LOG_INFO(LOG_CAT_HTTP, "%s \"%s %s\" %d", ip, method, target, status);
+LOG_DEBUG(LOG_CAT_CACHE, "...");
+LOG_TRACE(LOG_CAT_PERFORMANCE, "...");
+```
+
+`LogConfig` also supports JSON and syslog output formats, category filtering, a configurable
+rotation size and backup count. The server always uses plain text, all categories, 100 MiB and the
+settings described in [Logging](#8-logging); these are not exposed in `server.conf`.
+
+### Connection I/O
+
+Inside `server.c`, request code must use the `conn_t` helpers (`conn_read`, `conn_write_all`,
+`conn_write2`, `conn_send_file`). They choose between plain socket calls and OpenSSL based on
+`conn_t.ssl`. Do not call `send()` or `SSL_write()` directly from request handling.
+
+---
+
+## 11. Development
+
+### Build targets
+
+| Target              | Flags and effect                                                     |
+| ------------------- | -------------------------------------------------------------------- |
+| `make`              | `-O3 -march=native -mtune=native -flto -Werror`, plus hardening (`-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, PIE, full RELRO) |
+| `make debug`        | `-g -O0 -DDEBUG`, no `-Werror`. `DEBUG` is not used by the source; for more log output use `log_mode = debug` |
+| `make release`      | Like `make` without `-Werror`, plus `-funroll-loops -finline-functions -ffast-math` |
+| `make asan`         | `-g -O1` with AddressSanitizer and UndefinedBehaviorSanitizer        |
+| `make pgo-generate` | Instrumented build for profile-guided optimisation                   |
+| `make pgo-use`      | Rebuild using collected profiles. Both PGO targets run `make clean` first, which deletes `src/bin/` where GCC writes the profile data |
+| `make clean`        | Removes `src/bin/` and `./server`                                    |
+| `make install-deps` | Installs build dependencies with `apt-get` (Debian and Ubuntu)       |
+
+Objects are written to `src/bin/`, the binary to `./server`. If `pkg-config` is installed it is used
+to locate OpenSSL and nghttp2.
+
+The default build treats warnings as errors, so new code must compile cleanly with `-Wall -Wextra`.
+
+### Tests
+
+There are no unit tests. The scripts in `tests/` start a server in a temporary directory and test it
+over the network:
+
+| Command                          | What it does                                                     |
+| -------------------------------- | ---------------------------------------------------------------- |
+| `make test`                      | `tests/run_tests.sh`: starts `./server` on port 18080 and runs `tests/smoke_test.py` |
+| `make test-tls`                  | `tests/tls_test.sh`: self-signed certificate; HTTPS, HTTP/2 and WSS checks on 18080 and 18443 |
+| `make asan && make test && make test-tls` | The same suites under sanitizers; any sanitizer report fails the run |
+| `python3 tests/smoke_test.py HOST PORT` | HTTP checks against a server that is already running      |
+
+`CARBON_TEST_PORT` and `CARBON_TEST_HTTPS_PORT` override the ports. `run_tests.sh` adds a few
+fixtures to the temporary web root (`large.bin`, `subdir/`, and a symlink `escape.conf` that points
+outside it). New checks in `smoke_test.py` should depend only on those fixtures and files in
+`www/`, and skip when a file is missing, so the script still works against a plain `./server`.
+
+### Static analysis
+
+CI runs:
+
+```sh
+cppcheck --enable=all --inconclusive --suppress=missingIncludeSystem src/
+flawfinder --minlevel=1 src/
+```
+
+### Adding a configuration option
+
+1. Add a field to `ServerConfig` in `src/server_config.h`.
+2. Set its default in `init_config()` in `src/server_config.c`.
+3. In `src/config_parser.c`, add a `ConfigKey` value, a `key_map` entry and a `case` in the switch.
+4. Add it to the generated configuration in `entrypoint.sh` and a matching `ENV` in the
+   `Dockerfile`.
+
+Checks that involve more than one option belong at the end of `load_config()`, after the file has
+been read, because keys may appear in any order.
+
+Code style and the pull request process are described in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## 12. Troubleshooting
+
+### `Error binding port 443: Permission denied`
+
+Ports below 1024 require root or `CAP_NET_BIND_SERVICE`. `https_port` defaults to 443, so this
+appears as soon as `use_https` is enabled. Use a port of 1024 or higher, or grant the capability:
+
+```sh
+sudo setcap 'cap_net_bind_service=+ep' ./server
+```
+
+The capability is lost when the binary is rebuilt.
+
+### `Error binding port 8080: Address already in use`
+
+Another process holds the port:
+
+```sh
+ss -ltnp 'sport = :8080'
+```
+
+### `www_path 'www' is not accessible`
+
+`www_path` is relative to the working directory. Start the server from the directory that contains
+`www/`, or use an absolute path.
+
+### `Failed to load certificate`, `Failed to load private key`, `Private key does not match certificate`
+
+Check that the paths are correct relative to the working directory and that the files are PEM:
+
+```sh
+openssl x509 -in ssl/cert/cert.pem -noout -subject -dates
+openssl pkey -in ssl/key/key.key -noout && echo "key OK"
+```
+
+To check that they match, compare the public keys:
+
+```sh
+diff <(openssl x509 -in ssl/cert/cert.pem -noout -pubkey) \
+     <(openssl pkey -in ssl/key/key.key -pubout)
+```
+
+### `Error: enable_http2 requires use_https = true`
+
+HTTP/2 is only offered over TLS. Enable `use_https` or disable `enable_http2`.
+
+### The server exits immediately without an error message
+
+Check for `running = false` in the configuration.
+
+### Every request returns `403`
+
+- The path contains a character the sanitiser rejects (see [Path mapping](#path-mapping)).
+- The request is for a directory. Only `/` maps to `index.html`.
+- The file is a symlink that points outside the web root.
+- The server user cannot read the file.
+
+### HTTPS redirect points to the wrong host
+
+The `Location` header is built from `server_name`, not from the request's `Host` header. Set
+`server_name` to the public host name.
+
+### HTTP/2 is not negotiated
+
+Check that `enable_http2 = true`, that you are connecting to `https_port`, and that the client
+offers `h2`:
+
+```sh
+curl -v --http2 -k https://localhost:8443/ 2>&1 | grep -i alpn
+```
+
+### `429 Too Many Requests` during load tests
+
+The per-IP limit applies to all requests from one address, including benchmark tools. The limit is
+derived from the hardware at startup (see [Rate limiting](#rate-limiting)) and is not configurable;
+run load tests from several addresses, or change `base_rate` in `calculate_dynamic_rate_limit()`
+for testing.
+
+### Requests stall when many clients are connected
+
+Each open connection occupies a worker, including idle keep-alive, HTTP/2 and WebSocket
+connections. Raise `max_threads` (up to 64) or put a reverse proxy in front that limits idle
+connections.
+
+### `Illegal instruction` on startup
+
+The binary or Docker image was built with `-march=native` on a CPU with instructions the current
+machine lacks. Rebuild on the target machine.
+
+### Log file is not created
+
+Only the last directory in `log_file` is created automatically. Create any parent directories
+first, and check that the server user can write there.
+
+---
+
+## 13. References
+
+- [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110) – HTTP Semantics
+- [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112) – HTTP/1.1
+- [RFC 9113](https://www.rfc-editor.org/rfc/rfc9113) – HTTP/2
+- [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455) – The WebSocket Protocol
+- [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446) – TLS 1.3
+- [nghttp2 documentation](https://nghttp2.org/documentation/)
+- [OpenSSL documentation](https://www.openssl.org/docs/)

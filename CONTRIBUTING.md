@@ -1,339 +1,197 @@
-# Contributing to Carbon HTTP Server
+# Contributing to Carbon
 
-Thank you for your interest in contributing to Carbon! This document provides guidelines and instructions for contributing.
+This document explains how to set up a development build, the conventions the code follows, and
+what a pull request needs before it can be merged.
 
-## Table of Contents
+## Contents
 
-- [Code of Conduct](#code-of-conduct)
-- [Getting Started](#getting-started)
-- [Development Setup](#development-setup)
-- [How to Contribute](#how-to-contribute)
-- [Coding Standards](#coding-standards)
+- [Code of conduct](#code-of-conduct)
+- [Development setup](#development-setup)
+- [Reporting bugs and requesting features](#reporting-bugs-and-requesting-features)
+- [Making changes](#making-changes)
+- [Code style](#code-style)
+- [Conventions in the code base](#conventions-in-the-code-base)
 - [Testing](#testing)
-- [Pull Request Process](#pull-request-process)
+- [Pull requests](#pull-requests)
+- [Where help is useful](#where-help-is-useful)
 - [License](#license)
 
-## Code of Conduct
+## Code of conduct
 
-By participating in this project, you agree to maintain a respectful and inclusive environment. Please:
+Be respectful in issues, reviews and pull requests. Criticise code, not people.
 
-- Be respectful and considerate in all interactions
-- Accept constructive criticism gracefully
-- Focus on what is best for the project and community
-- Show empathy towards other contributors
+## Development setup
 
-## Getting Started
+You need Linux, GCC, GNU Make and the development headers for OpenSSL, libnghttp2, libmagic and
+zlib. On Debian or Ubuntu:
 
-### Prerequisites
-
-Before contributing, ensure you have:
-
-- Linux operating system (kernel 2.6.27+)
-- GCC 4.8+ or Clang 3.4+
-- Make build system
-- Required dependencies installed
-
-### Installing Dependencies
-
-```bash
-# Debian/Ubuntu/Raspberry Pi OS
-make install-deps
-
-# Or manually:
-sudo apt-get install -y \
-    libssl-dev \
-    libmagic-dev \
-    libnghttp2-dev \
-    build-essential \
-    pkg-config \
-    zlib1g-dev
+```sh
+sudo apt-get install build-essential pkg-config libssl-dev libnghttp2-dev libmagic-dev zlib1g-dev
 ```
 
-## Development Setup
+The tests also need Python 3 and `curl` with HTTP/2 support.
 
-1. **Fork the repository**
+Fork the repository, then:
 
-   Click the "Fork" button on GitHub to create your own copy.
+```sh
+git clone https://github.com/<your-user>/Carbon.git
+cd Carbon
+git remote add upstream https://github.com/Azreyo/Carbon.git
+make
+./server
+```
 
-2. **Clone your fork**
+`make debug` builds without optimisation and with debug symbols. See the
+[README](README.md#building) for the other build targets.
 
-   ```bash
-   git clone https://github.com/YOUR_USERNAME/Carbon.git
-   cd Carbon
-   ```
+## Reporting bugs and requesting features
 
-3. **Add upstream remote**
+Search the existing issues first. When opening a bug report, use the template and include the
+commit you built, your distribution, compiler version, the relevant parts of `server.conf`, the
+steps to reproduce and the log output.
 
-   ```bash
-   git remote add upstream https://github.com/Azreyo/Carbon.git
-   ```
+Do not report security vulnerabilities in public issues. Follow [SECURITY.md](SECURITY.md)
+instead.
 
-4. **Build the project**
+## Making changes
 
-   ```bash
-   # Standard build
-   make
+1. Create a branch from `main`, for example `fix/keep-alive-timeout` or `feat/ipv6`.
+2. Keep each commit focused on one change.
+3. Build with the default target. It uses `-Werror`, so any new warning fails the build.
+4. Run the tests described below, including the sanitizer build if you touched memory handling,
+   parsing or I/O.
+5. Update [DOCUMENTATION.md](DOCUMENTATION.md) and [README.md](README.md) if you change
+   anything a user can see: configuration keys, defaults, responses or build steps.
 
-   # Debug build (with symbols, no optimization)
-   make debug
+## Code style
 
-   # Release build (maximum optimization)
-   make release
-   ```
-
-5. **Run the server**
-
-   ```bash
-   ./server
-   # Or with a custom config
-   ./server server.conf
-   ```
-
-## How to Contribute
-
-### Reporting Bugs
-
-1. Check existing issues to avoid duplicates
-2. Use the bug report template if available
-3. Include:
-   - Clear description of the issue
-   - Steps to reproduce
-   - Expected vs actual behavior
-   - System information (OS, compiler version)
-   - Relevant log output
-
-### Suggesting Features
-
-1. Check existing issues and discussions
-2. Describe the feature and its use case
-3. Explain why it would benefit the project
-4. Consider implementation complexity
-
-### Submitting Code
-
-1. **Create a feature branch**
-
-   ```bash
-   git checkout -b feature/your-feature-name
-   # or
-   git checkout -b fix/bug-description
-   ```
-
-2. **Make your changes**
-
-   - Follow the [coding standards](#coding-standards)
-   - Keep commits focused and atomic
-   - Write meaningful commit messages
-
-3. **Test your changes**
-
-   ```bash
-   # Build and test
-   make clean && make
-   ./server
-
-   # Test with Docker
-   docker-compose up --build
-   ```
-
-4. **Submit a pull request**
-
-## Coding Standards
-
-### C Code Style
-
-- **Indentation**: 4 spaces (no tabs)
-- **Brace style**: Allman style (braces on new lines)
-- **Line length**: Maximum 100 characters
-- **Naming conventions**:
-  - Functions: `snake_case`
-  - Variables: `snake_case`
-  - Constants/Macros: `UPPER_SNAKE_CASE`
-  - Types/Structs: `snake_case_t` suffix
-
-### Example Code Style
+- 4-space indentation, no tabs.
+- Allman braces: the opening brace goes on its own line, including for `if`, loops and
+  `typedef struct`.
+- Lines up to 100 characters.
+- `snake_case` for functions and variables, `UPPER_SNAKE_CASE` for macros and constants.
+- New types use a `_t` suffix (`conn_t`, `http2_session_t`). `ServerConfig` and `LogMode` predate
+  this rule.
+- Pointer declarations attach the `*` to the type: `const char* path`.
 
 ```c
-// Good example
 typedef struct
 {
-    int socket_fd;
-    SSL *ssl;
-    bool is_https;
-} connection_t;
+    int fd;
+    SSL* ssl;
+    bool keep_alive;
+} example_conn_t;
 
-static int handle_connection(connection_t *conn)
+static int close_example(example_conn_t* conn)
 {
     if (!conn)
     {
         return -1;
     }
 
-    // Process connection
+    close(conn->fd);
     return 0;
 }
-
-#define MAX_BUFFER_SIZE 8192
 ```
 
-### Documentation
+The repository does not contain a `.clang-format` file, so follow the existing code by hand.
 
-- Add comments for complex logic
-- Document public functions with purpose and parameters
-- Update `DOCUMENTATION.md` for new features
-- Keep `README.md` current
+### Safety rules
 
-### Security Considerations
+- Use bounded string functions (`snprintf`, never `sprintf` or `strcpy` into fixed buffers from
+  untrusted input).
+- Check every return value, and release every resource on every error path.
+- Treat everything that comes from the network as untrusted, including header lengths and frame
+  sizes.
+- Do not log secrets or private keys.
 
-When contributing code:
+## Conventions in the code base
 
-- Validate all input
-- Use bounded string operations (`snprintf`, not `sprintf`)
-- Check return values
-- Avoid buffer overflows
-- Handle errors gracefully
-- Don't log sensitive information
+- **I/O.** Request code reads and writes through `conn_read`, `conn_write_all`, `conn_write2` and
+  `conn_send_file`, which handle both plain sockets and TLS. Do not call `send`, `recv`,
+  `SSL_read` or `SSL_write` directly.
+- **Shared request logic.** URL sanitising, opening files under the web root, MIME detection, rate
+  limiting and the compression decision live in `src/http_common.h` and are used by both the
+  HTTP/1.1 and HTTP/2 paths. Change security checks there, not in one protocol only.
+- **Blocking calls.** Every blocking read must have a timeout. A worker blocked forever is a
+  worker lost.
+- **Logging.** Use `LOG_ERROR`, `LOG_WARN`, `LOG_INFO`, `LOG_DEBUG` and `LOG_TRACE` with a
+  `LOG_CAT_*` category. `log_event()` is kept only for old call sites.
+- **Adding a configuration key.** Four places need changes:
+  1. a field in `ServerConfig` (`src/server_config.h`)
+  2. its default in `init_config` (`src/server_config.c`)
+  3. a `ConfigKey` value, a `key_map` entry and a `switch` case in `src/config_parser.c`
+  4. the generated config in `entrypoint.sh`, with a matching `ENV` line in the `Dockerfile`
 
-### Compiler Warnings
-
-All code must compile without warnings using:
-
-```bash
-gcc -Wall -Wextra -Werror
-```
-
-## Project Structure
-
-```
-Carbon/
-├── src/
-│   ├── server.c          # Main server implementation
-│   ├── config_parser.c   # Configuration file parser
-│   ├── server_config.c   # Server configuration defaults
-│   ├── server_config.h   # Configuration structures
-│   ├── http2.c           # HTTP/2 implementation
-│   ├── http2.h           # HTTP/2 headers
-│   ├── websocket.c       # WebSocket implementation
-│   ├── websocket.h       # WebSocket headers
-│   ├── performance.c     # Performance optimizations
-│   ├── performance.h     # Performance headers
-│   ├── logging.c         # Logging system
-│   └── logging.h         # Logging headers
-├── www/                  # Static web files
-├── server.conf           # Default configuration
-├── Makefile              # Build system
-├── Dockerfile            # Container build
-├── docker-compose.yml    # Container orchestration
-├── README.md             # Project overview
-├── DOCUMENTATION.md      # Detailed documentation
-├── SECURITY.md           # Security policy
-├── CONTRIBUTING.md       # This file
-└── LICENSE               # License terms
-```
+  Checks that involve more than one key go at the end of `load_config`, because keys can appear in
+  any order.
 
 ## Testing
 
-### Manual Testing
+There are no unit tests. The test suites start a server in a temporary directory and test it over
+the network:
 
-```bash
-# Basic HTTP test
-curl http://localhost:8080/
-
-# HTTPS test (if enabled)
-curl -k https://localhost:8443/
-
-# WebSocket test
-# Open www/websocket-test.html in browser
-
-# HTTP/2 test
-curl --http2 -k https://localhost:8443/
+```sh
+make test                                # HTTP/1.1 checks on port 18080
+make test-tls                            # HTTPS, HTTP/2 and WSS checks on ports 18080 and 18443
+make asan && make test && make test-tls  # the same suites under ASan and UBSan
+make clean && make                       # restore the normal build afterwards
 ```
 
-### Docker Testing
+Set `CARBON_TEST_PORT` and `CARBON_TEST_HTTPS_PORT` to use other ports.
 
-```bash
-# Build and run
-docker-compose up --build
+When you add a check to `tests/smoke_test.py`, make it depend only on files in `www/` or on the
+files `tests/run_tests.sh` creates (`large.bin`, `subdir/`, `escape.conf`), and skip it cleanly if
+the file is missing. The script is also meant to run against a plain `./server` started from the
+repository root.
 
-# Check logs
-docker logs carbon-http-server
+CI also runs static analysis. To run it locally:
 
-# Health check
-curl http://localhost:8080/
+```sh
+cppcheck --enable=all --inconclusive --suppress=missingIncludeSystem src/
+flawfinder --minlevel=1 src/
 ```
 
-### Performance Testing
+For a rough performance comparison before and after a change, `wrk` or `h2load` against a release
+build is enough:
 
-```bash
-# Using Apache Benchmark
-ab -n 10000 -c 100 http://localhost:8080/
-
-# Using wrk
+```sh
 wrk -t4 -c100 -d30s http://localhost:8080/
 ```
 
-## Pull Request Process
+## Pull requests
 
-1. **Ensure your code**:
-   - Compiles without warnings
-   - Follows coding standards
-   - Is properly documented
-   - Doesn't break existing functionality
+Titles start with a type prefix:
 
-2. **Update documentation** if needed:
-   - `README.md` for user-facing changes
-   - `DOCUMENTATION.md` for technical details
-   - Code comments for complex logic
+| Prefix      | Use for                                  |
+| ----------- | ---------------------------------------- |
+| `feat:`     | new functionality                        |
+| `fix:`      | bug fixes                                |
+| `security:` | fixes for security issues                |
+| `perf:`     | performance changes                      |
+| `refactor:` | code changes that do not change behaviour |
+| `docs:`     | documentation only                       |
 
-3. **Create the pull request**:
-   - Use a clear, descriptive title
-   - Reference any related issues
-   - Describe what changes were made and why
-   - Include testing steps
+In the description, explain what changed and why, link related issues, and list how you tested
+it. Before requesting review, check that:
 
-4. **Review process**:
-   - Maintainers will review your PR
-   - Address any requested changes
-   - Be patient and responsive
+- `make` succeeds with no warnings
+- `make test` and `make test-tls` pass, under `make asan` as well for memory-sensitive changes
+- documentation matches the new behaviour
 
-### PR Title Format
+Expect review comments. Push follow-up commits to the same branch rather than opening a new pull
+request.
 
-```
-feat: Add new feature description
-fix: Fix bug description
-docs: Update documentation
-refactor: Code refactoring
-perf: Performance improvement
-security: Security fix
-```
+## Where help is useful
 
-## Areas for Contribution
-
-Current areas where contributions are welcome:
-
-- [ ] Unit test implementation
-- [ ] Additional HTTP/2 features
-- [ ] Performance optimizations
-- [ ] Documentation improvements
-- [ ] Bug fixes
-- [ ] Security enhancements
-- [ ] Cross-platform support research
-- [ ] CI/CD pipeline improvements
-
-## Questions?
-
-If you have questions about contributing:
-
-1. Check existing documentation
-2. Search closed issues
-3. Open a discussion or issue
+- Unit tests for the parser, URL sanitising and WebSocket framing
+- IPv6 support
+- Range requests (`206 Partial Content`) and `If-Modified-Since`
+- Non-blocking connection handling, so idle connections stop occupying worker threads
+- Portability beyond Linux
 
 ## License
 
-By contributing to Carbon, you agree that your contributions will be licensed under the same [MIT License (Modified - Non-Commercial)](LICENSE) that covers the project.
-
-**Important**: Commercial use of contributions requires explicit permission from the copyright holders. See the LICENSE file for full terms.
-
----
-
-Thank you for contributing to Carbon HTTP Server! 🔥
+By contributing, you agree that your contributions are released under the project's
+[license](LICENSE): a modified MIT license that prohibits commercial use without written permission
+from the copyright holders.

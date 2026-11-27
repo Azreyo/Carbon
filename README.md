@@ -1,557 +1,237 @@
-<div align="center">
+# Carbon
 
-# 🔥 Carbon HTTP Server
+Carbon is a static file server for Linux, written in C. A single binary serves HTTP/1.1, HTTPS,
+HTTP/2 and WebSocket, using OpenSSL for TLS and nghttp2 for HTTP/2.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)](https://www.linux.org/)
-[![Language](https://img.shields.io/badge/Language-C-orange.svg)](https://en.wikipedia.org/wiki/C_(programming_language))
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](http://makeapullrequest.com)
-![HTTP/2](https://img.shields.io/badge/HTTP%2F2-✓-success)
-![WebSocket](https://img.shields.io/badge/WebSocket-RFC%206455-success)
-![SSL/TLS](https://img.shields.io/badge/SSL%2FTLS-OpenSSL-blue)
-![Epoll](https://img.shields.io/badge/I%2FO-epoll-orange)
+> **Status:** Carbon is in early development. Configuration keys and behaviour may change between
+> commits, and the code has not had an external security audit. If you expose it to the internet,
+> put it behind a reverse proxy.
 
-*Features HTTP/2, WebSocket, advanced security, caching, and asynchronous I/O capabilities*
+## Contents
 
-> **⚠️ WORK IN PROGRESS**: This project is currently under active development and is not yet a full release. Features may be incomplete, APIs may change, and bugs may be present. Use in production environments at your own risk.
+- [Features](#features)
+- [Requirements](#requirements)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [HTTPS and HTTP/2](#https-and-http2)
+- [WebSocket](#websocket)
+- [Docker](#docker)
+- [Building](#building)
+- [Testing](#testing)
+- [Limitations](#limitations)
+- [Project layout](#project-layout)
+- [Contributing](#contributing)
+- [License](#license)
 
-[Features](#-features) • [Installation](#-installation) • [Configuration](#-configuration) • [Usage](#-usage) • [Contributing](#-contributing) • [License](#-license) •  [Documentation](DOCUMENTATION.md)
+## Features
 
-</div>
+- HTTP/1.1 with keep-alive and request pipelining
+- HTTPS through OpenSSL, with HTTP/2 negotiated over ALPN and HTTP/1.1 as the fallback
+- WebSocket (RFC 6455) over `ws://` and `wss://`, handled by a built-in echo endpoint
+- In-memory file cache (mmap, files up to 10 MB) that checks size and modification time on every
+  hit, so changed files are never served stale
+- gzip compression for text, JSON, JavaScript, XML, SVG and WebAssembly, cached with the file
+- `ETag` and `Last-Modified` headers, with `304 Not Modified` for matching `If-None-Match`
+  requests over HTTP/1.1
+- Path resolution with `openat2(RESOLVE_BENEATH)`: neither request paths nor symlinks can reach
+  files outside the web root
+- Per-IP rate limiting, sized at startup from the CPU count and available memory
+- Security headers on HTTP/1.1 file and error responses: `Content-Security-Policy`,
+  `Strict-Transport-Security`, `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` and
+  `Permissions-Policy`
+- Logging with levels, categories and size-based rotation
+- Alpine-based Docker image that runs as an unprivileged user
 
----
+## Requirements
 
-## 📋 Table of Contents
+- Linux
+- GCC and GNU Make
+- Development headers for OpenSSL, libnghttp2, libmagic and zlib
 
-- [Overview](#-overview)
-- [Features](#-features)
-- [Prerequisites](#-prerequisites)
-- [Installation](#-installation)
-- [Configuration](#-configuration)
-- [Usage](#-usage)
-- [Project Structure](#-project-structure)
-- [Roadmap](#-roadmap)
-- [Contributing](#-contributing)
-- [Security](#-security)
-- [Documentation](DOCUMENTATION.md)
-- [License](#-license)
-- [Acknowledgments](#-acknowledgments)
+On Debian or Ubuntu:
 
-## 🌟 Overview
-
-Carbon is a modern, production-ready HTTP/HTTPS server implementation in C, designed for high performance and security. Built with modern Linux systems in mind, it features **full HTTP/2 support**, **RFC 6455 compliant WebSocket** implementation, epoll-based asynchronous I/O, thread pooling, and comprehensive security measures to deliver a robust web serving solution.
-
-**Key Highlights:**
-- 🚀 **HTTP/2 with ALPN** - Automatic protocol negotiation, multiplexing, and header compression
-- 🔌 **WebSocket Support** - Real-time bidirectional communication (ws:// and wss://)
-- 🔒 **Modern Security** - SSL/TLS, rate limiting, security headers, memory-safe operations
-- ⚡ **High Performance** - Epoll-based I/O, thread pooling, zero-copy transfers
-- 🛠️ **Easy Configuration** - Linux-style config files, comprehensive documentation
-
-## ✨ Features
-
-### 🚀 High Performance
-- **Asynchronous I/O**: Epoll-based event handling for maximum efficiency
-- **Thread Pool**: Efficient connection handling with configurable worker threads
-- **Memory-Mapped Files**: mmap-based file caching for frequently accessed files (up to 10MB)
-- **Buffer Pooling**: Reusable buffer pool to reduce memory allocations
-- **Smart Caching**: Multi-level file caching system to reduce disk I/O
-- **SendFile Optimization**: Zero-copy file transfers for better throughput
-- **Gzip Compression**: Dynamic compression for text-based content
-- **Keep-Alive Support**: Persistent connections to reduce overhead
-- **TCP Optimization**: Fine-tuned NODELAY, TCP_QUICKACK, and buffer configurations
-- **CPU Affinity**: Thread-to-core pinning for better cache utilization
-- **Dynamic Rate Limiting**: CPU-based adaptive rate limiting
-
-### 🔒 High Security
-- **SSL/TLS Support**: Full HTTPS support with modern cipher suites
-- **Auto HTTPS Redirect**: Automatic HTTP to HTTPS redirection
-- **Rate Limiting**: Per-IP rate limiting and DDoS protection
-- **Security Headers**: CSP, HSTS, X-Frame-Options, and more
-- **Input Sanitization**: Protection against path traversal and injection attacks
-- **Buffer Overflow Prevention**: Memory-safe operations throughout
-- **Memory Leak Prevention**: Comprehensive resource management and cleanup
-
-### 🌐 Modern Web Features
-- **HTTP/2 Support**: Full HTTP/2 implementation with ALPN negotiation
-- **WebSocket Support**: Full RFC 6455 compliant WebSocket implementation
-- **Secure WebSockets (wss://)**: Encrypted WebSocket connections over TLS
-- **Protocol Negotiation**: Automatic HTTP/2 or HTTP/1.1 via ALPN
-- **Real-time Communication**: Bidirectional messaging with WebSocket frames
-- **Binary & Text Frames**: Support for all WebSocket frame types (text, binary, ping, pong, close)
-
-### 🛠️ Developer Features
-- **Linux-Style Configuration**: Easy-to-edit .conf files with comments
-- **Comprehensive Logging**: Detailed logs with rotation support
-- **MIME Type Detection**: Automatic content-type detection via libmagic
-- **Debug Mode**: Built-in debugging support for development
-- **Echo Server**: Built-in WebSocket echo server for testing
-
-
-## 📦 Prerequisites
-
-Before building Carbon, ensure you have the following dependencies installed:
-
-```bash
-# Update package lists
-sudo apt-get update
-
-# Install required dependencies
-sudo apt-get install -y \
-    build-essential \
-    libssl-dev \
-    libmagic-dev \
-    libnghttp2-dev \
-    zlib1g-dev \
-    pkg-config
+```sh
+sudo apt-get install build-essential pkg-config libssl-dev libnghttp2-dev libmagic-dev zlib1g-dev
 ```
 
-## 🚀 Installation
+## Getting started
 
-### Using HTTP configuration
-
-```bash
-# Clone the repository
+```sh
 git clone https://github.com/Azreyo/Carbon.git
 cd Carbon
-
-# Install dependencies
-sudo apt-get update
-sudo apt-get install -y build-essential libssl-dev libmagic-dev libnghttp2-dev zlib1g-dev pkg-config
-
-# Build the server
 make
-
-# Run the server
-sudo ./server
+./server
 ```
 
-### Build Options
+The server listens on port 8080 and serves the `www/` directory. Open <http://localhost:8080> to
+check that it is running.
 
-Carbon provides multiple build configurations:
+Carbon reads `server.conf` from the current directory. To use a different file, pass its path:
 
-```bash
-make              # Standard build
-make debug        # Debug build with symbols
-make release      # Optimized release build
-make clean        # Clean build artifacts
-make install-deps # Install all dependencies (Debian systems only)
+```sh
+./server /etc/carbon/server.conf
 ```
 
-### Using Docker
+Relative paths in the configuration (`www_path`, `log_file`, `ssl_cert_path`, `ssl_key_path`) are
+resolved against the working directory, not against the location of the config file.
 
-Carbon includes full Docker support for easy deployment:
+## Configuration
 
-```bash
-# Using Docker Compose (recommended)
-docker-compose up -d
+`server.conf` contains `key = value` lines. Lines starting with `#` are comments, values may be
+quoted, and booleans accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`.
 
-# Or build and run manually
-docker build -t carbon-server .
-docker run -d -p 8080:8080 -p 8443:8443 \
-  -e PORT=8080 \
-  -e USE_HTTPS=false \
-  -e ENABLE_HTTP2=false \
-  -e ENABLE_WEBSOCKET=false \
-  carbon-server
+| Key                | Default             | Description                                                                         |
+| ------------------ | ------------------- | ----------------------------------------------------------------------------------- |
+| `port`             | `8080`              | Port for plain HTTP                                                                 |
+| `https_port`       | `443`               | Port for HTTPS. Ports below 1024 need root or `CAP_NET_BIND_SERVICE`                |
+| `use_https`        | `false`             | Start the HTTPS listener. Plain HTTP requests are then answered with a 301 to HTTPS |
+| `enable_http2`     | `false`             | Offer `h2` through ALPN. Requires `use_https`                                       |
+| `enable_websocket` | `false`             | Accept WebSocket upgrade requests                                                   |
+| `server_name`      | `127.0.0.1`         | Host name used in log lines and in the HTTPS redirect                               |
+| `max_threads`      | `0`                 | Number of worker threads. `0` means two per CPU core, up to 64                      |
+| `max_connections`  | `1024`              | Used when sizing the per-IP rate limit                                              |
+| `www_path`         | `www`               | Web root                                                                            |
+| `log_file`         | `log/server.log`    | Log file                                                                            |
+| `log_mode`         | `classic`           | `off`, `classic`, `debug` or `advanced`                                             |
+| `ssl_cert_path`    | `ssl/cert/cert.pem` | TLS certificate (PEM)                                                               |
+| `ssl_key_path`     | `ssl/key/key.key`   | TLS private key (PEM)                                                               |
 
-# Using the official image
-docker pull azreyo/carbon:latest
-docker run -d -p 8080:8080 azreyo/carbon:latest
-```
+The full reference, including log modes and internals, is in [DOCUMENTATION.md](DOCUMENTATION.md).
 
-**Docker Environment Variables:**
-- `SERVER_NAME`: Server domain/IP (default: 0.0.0.0)
-- `PORT`: Server port (default: 8080)
-- `USE_HTTPS`: Enable HTTPS (default: false)
-- `ENABLE_HTTP2`: Enable HTTP/2 (default: false)
-- `ENABLE_WEBSOCKET`: Enable WebSocket (default: false)
-- `MAX_THREADS`: Worker threads (default: 4)
-- `VERBOSE`: Verbose logging (default: true)
+## HTTPS and HTTP/2
 
-### Manual Compilation
+For local testing, generate a self-signed certificate:
 
-If you prefer manual compilation:
-
-```bash
-gcc src/server.c src/config_parser.c src/server_config.c src/websocket.c src/http2.c src/performance.c -o server \
-    -D_GNU_SOURCE \
-    -Wall -Wextra -O2 \
-    -lssl -lcrypto -lpthread -lmagic -lnghttp2 -lz
-```
-
-## ⚙️ Configuration
-
-### SSL/TLS Setup
-
-> **⚠️ Important**: Self-signed certificates should only be used for testing purposes. For production, use certificates from a trusted Certificate Authority like [Let's Encrypt](https://letsencrypt.org/).
-
-```bash
-# Create certificates directory
+```sh
 mkdir -p ssl/cert ssl/key
-
-# Generate self-signed certificate (for testing only)
-openssl req -x509 -newkey rsa:2048 \
-    -keyout ssl/key/key.key \
-    -out ssl/cert/cert.pem \
-    -days 365 -nodes \
-    -subj "/C=US/ST=State/L=City/O=Organization/CN=localhost"
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout ssl/key/key.key -out ssl/cert/cert.pem -subj "/CN=localhost"
 ```
 
-### Server Configuration
-
-Create or edit `server.conf` in the project root. Carbon uses a traditional Linux-style configuration format with `key = value` pairs:
+Enable TLS and HTTP/2 in `server.conf`:
 
 ```conf
-# Carbon Web Server Configuration File
-# Lines starting with # are comments
-
-# Server running state
-running = true
-
-# ---Network configuration---
-# Server listening port
-port = 8080
-# Enable HTTPS (requires valid certificates in certs/ directory)
-use_https = false
-# Enable HTTP/2 support (requires HTTPS)
-enable_http2 = false
-# Enable WebSocket support
-enable_websocket = false
-# Server name or IP address (used for logging and response headers)
-server_name = Your_domain/IP
-
-# ---Performance configuration---
-# Number of worker threads (0 = automatic: 2 per CPU core, max 64)
-max_threads = 0
-max_connections = 1024
-
-# ---Path configuration---
-# Log file location
-log_file = log/server.log
-# Log mode: off, classic, debug, advanced
-log_mode = classic
-# Path to www directory
-www_path = www
-# Path to public ssl certificate
-ssl_cert_path = ssl/cert/cert.pem
-# Path to private ssl key
-ssl_key_path = ssl/key/key.key
-```
-
-**Configuration Options:**
-- `running`: Server running state (default: true)
-- `port`: HTTP port (default: 8080)
-- `https_port`: HTTPS port (default: 443; use a port >= 1024 to run unprivileged)
-- `use_https`: Enable HTTPS - accepts: true/false, yes/no, on/off, 1/0 (requires SSL certificates)
-- `enable_http2`: Enable HTTP/2 support (requires HTTPS and ALPN, default: false)
-- `enable_websocket`: Enable WebSocket support (default: false)
-- `server_name`: Your domain or IP address
-- `max_threads`: Number of worker threads (default: 0 = 2 per CPU core, max 64). Each connection occupies a worker while it is open
-- `max_connections`: Maximum concurrent connections (default: 1024)
-- `log_file`: Path to log file (default: log/server.log)
-- `log_mode`: `off`, `classic`, `debug` or `advanced` (the legacy `verbose` boolean is still accepted)
-- `www_path`: Path to web root directory (default: www)
-- `ssl_cert_path`: Path to SSL certificate file (default: ssl/cert/cert.pem)
-- `ssl_key_path`: Path to SSL private key file (default: ssl/key/key.key)
-
-**Note:** Boolean values are flexible and accept multiple formats:
-- True: `true`, `yes`, `on`, `1`
-- False: `false`, `no`, `off`, `0`
-
-Values can optionally be quoted with single or double quotes.
-
-### Directory Structure
-
-Set up the required directory structure:
-
-```bash
-# Create web root and subdirectories
-mkdir -p www/{css,js,images}
-
-# Create logs directory
-mkdir -p log
-```
-
-## 🎯 Usage
-
-### Starting the Server
-
-```bash
-# Run the server
-./server
-
-# The server will start on the configured port (default: 8080)
-# Access it at http://localhost:8080
-```
-
-### Firewall Configuration
-
-If you're using UFW, allow the necessary ports:
-
-```bash
-# Allow HTTP port
-sudo ufw allow 8080/tcp
-
-# Allow HTTPS port (if using SSL)
-sudo ufw allow 443/tcp
-
-# Reload firewall
-sudo ufw reload
-```
-
-### Testing
-
-```bash
-# Test HTTP endpoint
-curl http://localhost:8080
-
-# Test HTTPS endpoint (if enabled)
-curl -k https://localhost:443
-
-# Test HTTP/2 (requires HTTPS)
-curl --http2 -k https://localhost:443
-
-# Verify HTTP/2 negotiation
-openssl s_client -connect localhost:443 -alpn h2 < /dev/null 2>&1 | grep "ALPN protocol"
-```
-
-### WebSocket Usage
-
-Carbon includes full WebSocket support for real-time bidirectional communication.
-
-**JavaScript Client Example:**
-```javascript
-// Connect to WebSocket server
-const ws = new WebSocket('ws://localhost:8080');
-
-// Connection opened
-ws.addEventListener('open', (event) => {
-    console.log('Connected to server');
-    ws.send('Hello Server!');
-});
-
-// Listen for messages
-ws.addEventListener('message', (event) => {
-    console.log('Message from server:', event.data);
-});
-
-// Handle errors
-ws.addEventListener('error', (error) => {
-    console.error('WebSocket error:', error);
-});
-
-// Connection closed
-ws.addEventListener('close', (event) => {
-    console.log('Disconnected from server');
-});
-```
-
-**Secure WebSocket (wss://):**
-```javascript
-const wss = new WebSocket('wss://your-domain.com');
-// Same API as above
-```
-
-**Testing with wscat:**
-```bash
-# Install wscat
-npm install -g wscat
-
-# Connect to WebSocket server
-wscat -c ws://localhost:8080
-
-# Connect to secure WebSocket
-wscat -c wss://localhost:443 --no-check
-
-# Type messages and press Enter to send
-# The server will echo them back
-```
-
-**Python Client Example:**
-```python
-import websocket
-
-def on_message(ws, message):
-    print(f"Received: {message}")
-
-def on_open(ws):
-    print("Connected")
-    ws.send("Hello from Python!")
-
-ws = websocket.WebSocketApp("ws://localhost:8080",
-                           on_message=on_message,
-                           on_open=on_open)
-ws.run_forever()
-```
-
-### HTTP/2 Support
-
-Carbon includes full HTTP/2 support with automatic protocol negotiation via ALPN.
-
-**Features:**
-- ✅ HTTP/2 server push (stream multiplexing)
-- ✅ HPACK header compression
-- ✅ Binary framing protocol
-- ✅ Automatic fallback to HTTP/1.1
-- ✅ ALPN protocol negotiation
-- ✅ Server-side stream management
-
-**Configuration:**
-
-Enable HTTP/2 in `server.conf`:
-```ini
 use_https = true
+https_port = 8443
 enable_http2 = true
-https_port = 443
 ```
 
-**Testing HTTP/2:**
+Then check that HTTP/2 is negotiated:
 
-```bash
-# Test with curl (verbose)
-curl -v --http2 -k https://localhost:443/
-
-# Check ALPN negotiation
-openssl s_client -connect localhost:443 -alpn h2 < /dev/null 2>&1 | grep "ALPN protocol"
-
-# Test with h2load (load testing)
-h2load -n 1000 -c 10 https://localhost:443/
-
-# Use the diagnostic script
-./check-http2.sh
+```sh
+curl -k --http2 -I https://localhost:8443/
 ```
 
-**Browser Support:**
+In production, use a certificate from a trusted CA such as [Let's Encrypt](https://letsencrypt.org/).
 
-All modern browsers support HTTP/2:
-- ✅ Chrome/Chromium 40+
-- ✅ Firefox 36+
-- ✅ Safari 9+
-- ✅ Edge (all versions)
-- ✅ Opera 27+
+## WebSocket
 
-Browsers automatically negotiate HTTP/2 when connecting to HTTPS sites that support it.
+With `enable_websocket = true`, a request with a valid upgrade handshake is switched to the
+WebSocket protocol. The server echoes every text and binary message back to the client, pings idle
+connections every 30 seconds and closes connections that miss two pings. Client frames must be
+masked, as RFC 6455 requires.
 
-**Performance Benefits:**
+`www/websocket-test.html` is a small browser client. From the command line:
 
-HTTP/2 provides significant performance improvements:
-- **Multiplexing**: Multiple requests over a single connection
-- **Header Compression**: Reduced overhead with HPACK
-- **Server Push**: Proactive resource delivery
-- **Binary Protocol**: More efficient parsing
-- **Stream Prioritization**: Better resource loading
-
-
-## 📁 Project Structure
-
-```
-Carbon/
-├── src/
-│   ├── server.c          # Main server implementation
-│   ├── server_config.c   # Configuration management
-│   ├── server_config.h   # Configuration headers
-│   ├── config_parser.c   # Configuration file parser
-│   ├── websocket.c       # WebSocket implementation
-│   ├── websocket.h       # WebSocket headers
-│   ├── http2.c           # HTTP/2 implementation
-│   ├── http2.h           # HTTP/2 headers
-│   ├── performance.c     # Performance optimizations
-│   ├── performance.h     # Performance headers
-│   └── bin/              # Compiled object files
-├── Makefile              # Build configuration
-├── Dockerfile            # Docker container configuration
-├── docker-compose.yml    # Docker Compose configuration
-├── docker-push.sh        # Docker image push script
-├── server.conf           # Server configuration file (Linux-style)
-├── README.md             # This file
-├── DOCUMENTATION.md      # Comprehensive documentation
-├── LICENSE               # MIT License
-├── ssl/                  # SSL certificates directory (create this)
-│   ├── cert/
-│   │   └── cert.pem      # SSL certificate
-│   └── key/
-│       └── key.key       # SSL private key
-├── www/                  # Web root directory
-│   ├── index.html
-│   └── websocket-test.html  # WebSocket test client
-└── log/                  # Log files
-    └── server.log
+```sh
+npx wscat -c ws://localhost:8080/
 ```
 
-## 🗺️ Roadmap
+## Docker
 
-| Feature | Priority | Status |
-|---------|----------|--------|
-| HTTP/2 Support | High | ✅ Implemented |
-| WebSocket Support | High | ✅ Implemented |
-| Secure WebSocket (wss://) | High | ✅ Implemented |
-| API Rate Limiting | High | ✅ Implemented |
-| Security Headers | High | ✅ Implemented |
-| Memory Leak Prevention | High | ✅ Implemented |
-| Performance Optimizations | High | ✅ Implemented |
-| File Caching (mmap) | High | ✅ Implemented |
-| Buffer Pooling | High | ✅ Implemented |
-| Docker Support | Medium | ✅ Implemented |
-| Gzip Compression | Medium | ✅ Implemented |
-| User Authentication | High | 📋 Planned |
-| Reverse Proxy Mode | Medium | 📋 Planned |
-| Load Balancing | Low | 📋 Planned |
-| Comprehensive API Docs | Medium | 🔄 In Progress |
+```sh
+docker compose up --build
+```
 
-## 🤝 Contributing
+`docker-compose.yml` builds the image, mounts `./www` read-only and runs the container with all
+capabilities dropped. At startup, `entrypoint.sh` generates `server.conf` from these environment
+variables:
 
-Contributions are welcome! Here's how you can help:
+| Variable           | Default                  | Notes                                              |
+| ------------------ | ------------------------ | -------------------------------------------------- |
+| `SERVER_NAME`      | `0.0.0.0`                |                                                    |
+| `PORT`             | `8080`                   |                                                    |
+| `HTTPS_PORT`       | `8443`                   |                                                    |
+| `USE_HTTPS`        | `false`                  | Needs a certificate and key mounted under `/app/ssl` |
+| `ENABLE_HTTP2`     | `false`                  |                                                    |
+| `ENABLE_WEBSOCKET` | `false`                  |                                                    |
+| `MAX_THREADS`      | `0`                      | `docker-compose.yml` sets this to `4`              |
+| `MAX_CONNECTIONS`  | `1024`                   |                                                    |
+| `LOG_MODE`         | `classic`                |                                                    |
+| `SSL_CERT_PATH`    | `/app/ssl/cert/cert.pem` |                                                    |
+| `SSL_KEY_PATH`     | `/app/ssl/key/key.key`   |                                                    |
+| `KEEP_CONFIG`      | `false`                  | Set to `true` to use a mounted `/app/server.conf` unchanged |
 
-1. **Fork** the repository
-2. **Create** a feature branch (`git checkout -b feature/AmazingFeature`)
-3. **Commit** your changes (`git commit -m 'Add some AmazingFeature'`)
-4. **Push** to the branch (`git push origin feature/AmazingFeature`)
-5. **Open** a Pull Request
+For HTTPS, mount your certificate and key as shown in the commented lines of `docker-compose.yml`.
 
-Please ensure your code:
-- Follows the existing code style
-- Includes appropriate comments
-- Passes all tests
-- Updates documentation as needed
+## Building
 
-## 🔐 Security
+| Command                            | Result                                                           |
+| ---------------------------------- | ---------------------------------------------------------------- |
+| `make`                             | Optimised build (`-O3 -march=native -flto -Werror`) to `./server` |
+| `make debug`                       | Debug build (`-g -O0 -DDEBUG`)                                   |
+| `make release`                     | Optimised build with `-funroll-loops` and `-ffast-math`          |
+| `make asan`                        | Build with AddressSanitizer and UndefinedBehaviorSanitizer       |
+| `make pgo-generate`, `make pgo-use` | Profile-guided optimisation, in two passes                      |
+| `make clean`                       | Remove object files and the binary                               |
 
-Carbon implements multiple security layers, but for production deployments:
+Because of `-march=native`, a binary built on one machine may not run on a CPU with fewer
+instruction set extensions. Build on the target machine, or use the Docker image.
 
-- ✅ **Use a reverse proxy** (Nginx, Apache) for additional security
-- ✅ **Obtain proper SSL certificates** from Let's Encrypt or another CA
-- ✅ **Keep dependencies updated** regularly
-- ✅ **Monitor server logs** for suspicious activity
-- ✅ **Conduct regular security audits**
-- ✅ **Implement firewall rules** to restrict access
-- ✅ **Use strong passwords** and authentication mechanisms
+## Testing
 
-**Reporting Security Issues**: Please report security vulnerabilities to the maintainers privately before public disclosure.
+The tests are black-box: they start a server and talk to it over the network.
 
-## 📚 Documentation
+```sh
+make test                                # HTTP checks on port 18080
+make test-tls                            # HTTPS, HTTP/2 and WSS checks on ports 18080 and 18443
+make asan && make test && make test-tls  # the same suites under sanitizers
+```
 
-Detailed documentation on how to use carbon server - see the [Documentation](DOCUMENTATION.md) for more details.
+Set `CARBON_TEST_PORT` and `CARBON_TEST_HTTPS_PORT` to use other ports. To run the HTTP checks
+against a server that is already running:
 
-## 📄 License
+```sh
+python3 tests/smoke_test.py localhost 8080
+```
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+## Limitations
 
-## 🙏 Acknowledgments
+- Only `GET` and `HEAD` are served. Other methods get `405 Method Not Allowed` and the connection
+  is closed.
+- Each open connection occupies a worker thread until it closes, so idle WebSocket and HTTP/2
+  clients count against `max_threads`.
+- No range requests or directory listings. Conditional requests are limited to `If-None-Match` on
+  HTTP/1.1; `If-Modified-Since` is ignored.
+- Static files only: no CGI, proxying or virtual hosts.
 
-Carbon is built with these excellent open-source libraries:
+## Project layout
 
-- [OpenSSL](https://www.openssl.org/) - SSL/TLS cryptography and ALPN support
-- [nghttp2](https://nghttp2.org/) - HTTP/2 protocol implementation
-- [libmagic](https://www.darwinsys.com/file/) - MIME type detection
+```
+src/
+  server.c          startup, listeners, worker pool, HTTP/1.1 and WebSocket handling
+  http2.c           HTTP/2 sessions on top of nghttp2
+  websocket.c       WebSocket handshake and frame encoding
+  performance.c     task queue and file cache
+  http_common.h     helpers shared by the HTTP/1.1 and HTTP/2 code paths
+  config_parser.c   server.conf parser
+  server_config.c   configuration defaults
+  logging.c         logging and log rotation
+tests/              black-box test scripts
+www/                default web root
+```
 
----
+## Contributing
 
-<div align="center">
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the code style and pull request process. Commit and pull
+request titles start with a type prefix: `feat:`, `fix:`, `docs:`, `refactor:`, `perf:` or
+`security:`.
 
-**Made with ❤️ by [Azreyo](https://github.com/Azreyo)**
+Please report security vulnerabilities privately, as described in [SECURITY.md](SECURITY.md),
+rather than in a public issue.
 
-⭐ Star this repository if you find it helpful!
+## License
 
-</div>
-
+Carbon is released under a modified MIT license that prohibits commercial use without written
+permission from the copyright holders. Derivative works must be released under the same terms. See
+[LICENSE](LICENSE) for the full text.
