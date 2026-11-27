@@ -3,422 +3,338 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Carbon Server - It works!</title>
+    <meta name="color-scheme" content="light dark">
+    <title>Carbon is running</title>
     <style>
+        :root {
+            --bg: #fafafa;
+            --surface: #ffffff;
+            --raised: #f4f4f5;
+            --text: #171717;
+            --text-2: #525252;
+            --muted: #737373;
+            --line: rgba(23, 23, 23, 0.08);
+            --ok: #16a34a;
+            --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            :root {
+                --bg: #141415;
+                --surface: #19191b;
+                --raised: #232325;
+                --text: #ededed;
+                --text-2: #a1a1a6;
+                --muted: #85858b;
+                --line: rgba(237, 237, 237, 0.08);
+                --ok: #4cc38a;
+            }
+        }
+
         * {
-            margin: 0;
-            padding: 0;
             box-sizing: border-box;
         }
-        
+
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-            background: #f5f5f5;
-            color: #333;
-            line-height: 1.6;
-        }
-        
-        .container {
-            max-width: 960px;
-            margin: 0 auto;
-            padding: 20px;
-            background: white;
-            min-height: 100vh;
-        }
-        
-        header {
-            border-bottom: 3px solid #dc3545;
-            padding-bottom: 20px;
-            margin-bottom: 30px;
-        }
-        
-        h1 {
-            color: #dc3545;
-            font-size: 2.5em;
-            font-weight: 300;
-            margin-bottom: 10px;
-        }
-        
-        .subtitle {
-            color: #666;
-            font-size: 1.2em;
-            font-weight: 300;
-        }
-        
-        .success-box {
-            background: #d4edda;
-            border: 1px solid #c3e6cb;
-            border-left: 4px solid #28a745;
-            padding: 15px 20px;
-            margin: 20px 0;
-            border-radius: 4px;
-        }
-        
-        .success-box h2 {
-            color: #155724;
-            font-size: 1.3em;
-            margin-bottom: 10px;
-        }
-        
-        .success-box p {
-            color: #155724;
             margin: 0;
+            background: var(--bg);
+            color: var(--text);
+            font: 15px/24px var(--sans);
         }
-        
+
+        main {
+            max-width: 720px;
+            margin: 0 auto;
+            padding: 64px 24px 48px;
+        }
+
+        .brand {
+            margin: 0 0 48px;
+            font-size: 16px;
+            font-weight: 500;
+            line-height: 1;
+        }
+
+        h1 {
+            margin: 0 0 12px;
+            font-size: 40px;
+            font-weight: 500;
+            line-height: 1.1;
+            letter-spacing: -0.02em;
+        }
+
+        .lead {
+            max-width: 36rem;
+            margin: 0 0 24px;
+            color: var(--text-2);
+            font-size: 18px;
+            line-height: 28px;
+        }
+
+        .status {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px 16px;
+            padding: 12px 16px;
+            background: var(--surface);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            font: 13px/20px var(--mono);
+            color: var(--text-2);
+        }
+
+        .status strong {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            color: var(--text);
+            font-weight: 500;
+        }
+
+        .status strong::before {
+            content: "";
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--ok);
+        }
+
         section {
-            margin: 30px 0;
+            margin-top: 48px;
         }
-        
+
         h2 {
-            color: #333;
-            font-size: 1.8em;
-            margin-bottom: 15px;
-            border-bottom: 2px solid #e9ecef;
-            padding-bottom: 10px;
+            margin: 0 0 12px;
+            font-size: 20px;
+            font-weight: 500;
+            line-height: 28px;
         }
-        
-        h3 {
-            color: #555;
-            font-size: 1.3em;
-            margin: 20px 0 10px 0;
-        }
-        
+
         p {
-            margin: 10px 0;
+            margin: 0 0 12px;
+            color: var(--text-2);
         }
-        
-        code {
-            background: #f4f4f4;
-            padding: 2px 6px;
-            border-radius: 3px;
-            font-family: 'Courier New', monospace;
-            color: #e83e8c;
-        }
-        
-        pre {
-            background: #f8f9fa;
-            border: 1px solid #dee2e6;
-            border-left: 4px solid #007bff;
-            padding: 15px;
-            margin: 15px 0;
-            overflow-x: auto;
-            border-radius: 4px;
-        }
-        
-        pre code {
-            background: none;
-            padding: 0;
-            color: #333;
-        }
-        
-        .info-box {
-            background: #d1ecf1;
-            border: 1px solid #bee5eb;
-            border-left: 4px solid #17a2b8;
-            padding: 15px 20px;
-            margin: 20px 0;
-            border-radius: 4px;
-        }
-        
-        .info-box strong {
-            color: #0c5460;
-        }
-        
-        .warning-box {
-            background: #fff3cd;
-            border: 1px solid #ffeaa7;
-            border-left: 4px solid #ffc107;
-            padding: 15px 20px;
-            margin: 20px 0;
-            border-radius: 4px;
-        }
-        
-        .warning-box strong {
-            color: #856404;
-        }
-        
-        ul {
-            margin: 15px 0;
-            padding-left: 30px;
-        }
-        
-        li {
-            margin: 8px 0;
-        }
-        
+
         a {
-            color: #007bff;
-            text-decoration: none;
+            color: var(--text);
+            text-decoration-color: var(--muted);
+            text-underline-offset: 3px;
         }
-        
+
         a:hover {
-            text-decoration: underline;
+            text-decoration-color: var(--text);
         }
-        
-        .button {
-            display: inline-block;
-            background: #007bff;
-            color: white;
-            padding: 10px 20px;
+
+        a:focus-visible {
+            outline: 2px solid var(--text);
+            outline-offset: 2px;
             border-radius: 4px;
-            text-decoration: none;
-            margin: 10px 10px 10px 0;
-            transition: 0.3s;
         }
-        
-        .button:hover {
-            background: #0056b3;
-            text-decoration: none;
+
+        code {
+            font: 13px/20px var(--mono);
+            color: var(--text);
         }
-        
-        .button.secondary {
-            background: #6c757d;
+
+        p code,
+        td code {
+            padding: 2px 4px;
+            background: var(--raised);
+            border-radius: 4px;
         }
-        
-        .button.secondary:hover {
-            background: #545b62;
+
+        pre {
+            margin: 0 0 12px;
+            padding: 12px 16px;
+            overflow-x: auto;
+            background: var(--raised);
+            border: 1px solid var(--line);
+            border-radius: 8px;
         }
-        
+
+        .prompt {
+            color: var(--muted);
+            user-select: none;
+        }
+
+        .comment {
+            color: var(--muted);
+        }
+
+        table {
+            width: 100%;
+            margin: 0 0 12px;
+            border-collapse: collapse;
+            font-size: 14px;
+            line-height: 20px;
+        }
+
+        th,
+        td {
+            padding: 8px 12px 8px 0;
+            border-bottom: 1px solid var(--line);
+            text-align: left;
+            vertical-align: top;
+        }
+
+        th {
+            color: var(--muted);
+            font-weight: 400;
+        }
+
+        td {
+            color: var(--text-2);
+        }
+
+        td:first-child,
+        td:nth-child(2) {
+            white-space: nowrap;
+        }
+
         footer {
-            margin-top: 50px;
-            padding-top: 20px;
-            border-top: 1px solid #dee2e6;
-            color: #666;
-            font-size: 0.9em;
-            text-align: center;
+            margin-top: 64px;
+            padding-top: 16px;
+            border-top: 1px solid var(--line);
+            color: var(--muted);
+            font-size: 14px;
+            line-height: 20px;
         }
-        
-        .features {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-            gap: 20px;
-            margin: 20px 0;
-        }
-        
-        .feature {
-            padding: 15px;
-            background: #f8f9fa;
-            border-radius: 4px;
-            border-left: 3px solid #007bff;
-        }
-        
-        .feature h4 {
-            color: #007bff;
-            margin-bottom: 8px;
+
+        @media (max-width: 560px) {
+            main {
+                padding-top: 40px;
+            }
+
+            .brand {
+                margin-bottom: 32px;
+            }
+
+            h1 {
+                font-size: 32px;
+            }
+
+            td:nth-child(2) {
+                white-space: normal;
+            }
         }
     </style>
 </head>
 <body>
-    <div class="container">
-        <header>
-            <h1>🔥 Carbon Web Server</h1>
-            <p class="subtitle">High-Performance HTTP/HTTPS Server with WebSocket Support</p>
-        </header>
+    <main>
+        <p class="brand">Carbon</p>
 
-        <div class="success-box">
-            <h2>✓ It works!</h2>
-            <p>The Carbon web server is installed and running successfully. This is the default page that is displayed when the server is working correctly.</p>
+        <h1>It works</h1>
+        <p class="lead">Carbon is running and serving files. This is the default page at
+            <code>www/index.html</code>, replace it with your own.</p>
+
+        <div class="status">
+            <strong>Running</strong>
+            <span>Serves GET and HEAD, other methods get 405</span>
         </div>
 
         <section>
-            <h2>About This Server</h2>
-            <p>Carbon is a high-performance, production-ready HTTP/HTTPS server written in C for Linux systems. It features modern web technologies including WebSocket support, SSL/TLS encryption, and comprehensive security measures.</p>
-            
-            <div class="features">
-                <div class="feature">
-                    <h4>⚡ High Performance</h4>
-                    <p>Epoll-based async I/O, zero-copy file transfers, and thread pooling</p>
-                </div>
-                <div class="feature">
-                    <h4>🔒 Secure by Default</h4>
-                    <p>SSL/TLS support, rate limiting, security headers, and input sanitization</p>
-                </div>
-                <div class="feature">
-                    <h4>🌐 WebSocket Ready</h4>
-                    <p>Full RFC 6455 compliant WebSocket implementation for real-time apps</p>
-                </div>
-                <div class="feature">
-                    <h4>🛠️ Easy Configuration</h4>
-                    <p>Simple Linux-style configuration file with comments</p>
-                </div>
-            </div>
+            <h2>Serve your own files</h2>
+            <p>Put your files in the web root (<code>www_path</code>, <code>www</code> by default).
+                Changed files are picked up on the next request, no restart needed.</p>
+            <p>Only <code>/</code> maps to <code>index.html</code>. Every other file is requested by
+                its full path, for example <code>/docs/index.html</code>. File names should use letters,
+                digits, <code>-</code>, <code>_</code>, <code>.</code> and <code>~</code>.</p>
         </section>
 
         <section>
-            <h2>Quick Links</h2>
-            <a href="/websocket-test.html" class="button">Test WebSocket</a>
-            <a href="https://github.com/Azreyo/Carbon" class="button secondary">Documentation</a>
+            <h2>Start and stop</h2>
+<pre><code><span class="prompt">$ </span>./server                       <span class="comment"># reads server.conf in the current directory</span>
+<span class="prompt">$ </span>./server /etc/carbon/server.conf</code></pre>
+            <p>Stop it with <code>Ctrl+C</code>, or send <code>SIGTERM</code>. Relative paths in the
+                config are resolved against the directory you start the server from.</p>
         </section>
 
         <section>
-            <h2>Configuration</h2>
-            <p>The server is configured through the <code>server.conf</code> file located in the server root directory.</p>
-            
-            <h3>Basic Configuration Example</h3>
-            <pre><code># Carbon Web Server Configuration File
-
-# Server listening port
-port = 8080
-
-# Enable HTTPS (requires valid certificates in certs/ directory)
-use_https = false
-
-# Log file location
-log_file = log/server.log
-
-# Maximum number of worker threads
-max_threads = 4
-
-# Server name or IP address
-server_name = localhost
-
-# Enable verbose logging
-verbose = true
-
-# Enable WebSocket support
-enable_websocket = true</code></pre>
-
-            <div class="info-box">
-                <strong>Note:</strong> After modifying the configuration file, restart the server for changes to take effect.
-            </div>
+            <h2>Configure</h2>
+            <p>Settings live in <code>server.conf</code> as <code>key = value</code> lines. They are
+                read once at startup, so restart the server after editing.</p>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Key</th>
+                        <th>Default</th>
+                        <th>What it does</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><code>port</code></td>
+                        <td>8080</td>
+                        <td>Plain HTTP port</td>
+                    </tr>
+                    <tr>
+                        <td><code>www_path</code></td>
+                        <td>www</td>
+                        <td>Directory that is served</td>
+                    </tr>
+                    <tr>
+                        <td><code>max_threads</code></td>
+                        <td>0</td>
+                        <td>Worker threads, 0 means 2 per CPU core</td>
+                    </tr>
+                    <tr>
+                        <td><code>use_https</code></td>
+                        <td>false</td>
+                        <td>Enable TLS on <code>https_port</code></td>
+                    </tr>
+                    <tr>
+                        <td><code>https_port</code></td>
+                        <td>443</td>
+                        <td>HTTPS port, below 1024 needs root or CAP_NET_BIND_SERVICE</td>
+                    </tr>
+                    <tr>
+                        <td><code>enable_http2</code></td>
+                        <td>false</td>
+                        <td>Offer HTTP/2 over TLS</td>
+                    </tr>
+                    <tr>
+                        <td><code>enable_websocket</code></td>
+                        <td>false</td>
+                        <td>Accept WebSocket upgrades (echoes messages back)</td>
+                    </tr>
+                    <tr>
+                        <td><code>log_file</code></td>
+                        <td>log/server.log</td>
+                        <td>Access and error log</td>
+                    </tr>
+                    <tr>
+                        <td><code>log_mode</code></td>
+                        <td>classic</td>
+                        <td>off, classic, debug or advanced</td>
+                    </tr>
+                </tbody>
+            </table>
         </section>
 
         <section>
-            <h2>Enabling HTTPS</h2>
-            <p>To enable HTTPS support, you'll need SSL certificates. You can use self-signed certificates for testing or obtain certificates from Let's Encrypt for production.</p>
-            
-            <h3>Generate Self-Signed Certificates (Testing Only)</h3>
-            <pre><code># Create certificates directory
-mkdir -p certs
-
-# Generate self-signed certificate
-openssl req -x509 -newkey rsa:4096 -nodes \
-    -keyout certs/key.pem \
-    -out certs/cert.pem \
-    -days 365 \
-    -subj "/C=US/ST=State/L=City/O=Organization/CN=localhost"</code></pre>
-            
-            <h3>Enable HTTPS in Configuration</h3>
-            <pre><code># Edit server.conf
-use_https = true</code></pre>
-            
-            <div class="warning-box">
-                <strong>Warning:</strong> Self-signed certificates will show security warnings in browsers. For production, use certificates from a trusted Certificate Authority like Let's Encrypt.
-            </div>
+            <h2>Enable HTTPS</h2>
+            <p>For local testing, create a self-signed certificate at the default paths:</p>
+<pre><code><span class="prompt">$ </span>mkdir -p ssl/cert ssl/key
+<span class="prompt">$ </span>openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+    -keyout ssl/key/key.key -out ssl/cert/cert.pem -subj "/CN=localhost"</code></pre>
+            <p>Then set <code>use_https = true</code>, pick an <code>https_port</code> such as 8443 and
+                restart. Plain HTTP requests are redirected to HTTPS. Use a certificate from a trusted
+                CA in production.</p>
         </section>
 
         <section>
-            <h2>WebSocket Support</h2>
-            <p>Carbon includes full WebSocket support (RFC 6455 compliant) for building real-time applications.</p>
-            
-            <h3>Test WebSocket Connection</h3>
-            <p>Use the built-in test client:</p>
-            <pre><code># Browser
-http://localhost:8080/websocket-test.html
-
-# Command line (requires wscat: npm install -g wscat)
-wscat -c ws://localhost:8080
-
-# Secure WebSocket (if HTTPS enabled)
-wscat -c wss://localhost:443</code></pre>
-            
-            <h3>JavaScript Example</h3>
-            <pre><code>// Connect to WebSocket server
-const ws = new WebSocket('ws://localhost:8080');
-
-// Connection opened
-ws.addEventListener('open', (event) => {
-    console.log('Connected!');
-    ws.send('Hello Server!');
-});
-
-// Listen for messages
-ws.addEventListener('message', (event) => {
-    console.log('Received:', event.data);
-});</code></pre>
-        </section>
-
-        <section>
-            <h2>Directory Structure</h2>
-            <p>Understanding the server directory layout:</p>
-            <ul>
-                <li><code>www/</code> - Web root directory (place your HTML, CSS, JS files here)</li>
-                <li><code>certs/</code> - SSL certificate files (cert.pem, key.pem)</li>
-                <li><code>log/</code> - Server log files</li>
-                <li><code>server.conf</code> - Main configuration file</li>
-                <li><code>server</code> - Server executable</li>
-            </ul>
-        </section>
-
-        <section>
-            <h2>Common Tasks</h2>
-            
-            <h3>Start the Server</h3>
-            <pre><code>./server</code></pre>
-            
-            <h3>Stop the Server</h3>
-            <pre><code># Press Ctrl+C in the server terminal
-# Or send SIGTERM signal
-kill -TERM $(pgrep -f './server')</code></pre>
-            
-            <h3>View Logs</h3>
-            <pre><code>tail -f log/server.log</code></pre>
-            
-            <h3>Test HTTP Connection</h3>
-            <pre><code>curl http://localhost:8080</code></pre>
-            
-            <h3>Rebuild After Code Changes</h3>
-            <pre><code>make clean && make</code></pre>
-        </section>
-
-        <section>
-            <h2>Troubleshooting</h2>
-            
-            <h3>Port Already in Use</h3>
-            <p>If you see "Address already in use" errors:</p>
-            <pre><code># Find process using port 8080
-sudo lsof -i :8080
-
-# Or
-sudo netstat -tulpn | grep 8080
-
-# Kill the process
-kill -9 &lt;PID&gt;</code></pre>
-            
-            <h3>Permission Denied for Port 443</h3>
-            <p>Ports below 1024 require root privileges:</p>
-            <pre><code># Option 1: Run as root (not recommended for production)
-sudo ./server
-
-# Option 2: Use setcap to grant capability
-sudo setcap 'cap_net_bind_service=+ep' ./server
-./server</code></pre>
-            
-            <h3>WebSocket Connection Failed</h3>
-            <ul>
-                <li>Ensure <code>enable_websocket = true</code> in server.conf</li>
-                <li>Use <code>ws://</code> for HTTP and <code>wss://</code> for HTTPS</li>
-                <li>Check browser console (F12) for detailed error messages</li>
-                <li>Verify server logs for connection attempts</li>
-            </ul>
-        </section>
-
-        <section>
-            <h2>Security Best Practices</h2>
-            <ul>
-                <li><strong>Use HTTPS:</strong> Always enable HTTPS for production deployments</li>
-                <li><strong>Firewall Configuration:</strong> Use UFW or iptables to restrict access</li>
-                <li><strong>Rate Limiting:</strong> Enabled by default to prevent abuse</li>
-                <li><strong>Regular Updates:</strong> Keep the server and dependencies updated</li>
-                <li><strong>Log Monitoring:</strong> Regularly check logs for suspicious activity</li>
-                <li><strong>Strong Certificates:</strong> Use proper SSL certificates from trusted CAs</li>
-            </ul>
+            <h2>Logs</h2>
+<pre><code><span class="prompt">$ </span>tail -f log/server.log</code></pre>
+            <p>One line is written per request. Set <code>log_mode = debug</code> when you need more
+                detail.</p>
         </section>
 
         <footer>
-            <p><strong>Carbon Web Server</strong> | <a href="https://github.com/Azreyo/Carbon">GitHub Repository</a> | Licensed under MIT</p>
-            <p>If you can see this page, the server is working correctly.</p>
+            Full reference in <a href="https://github.com/Azreyo/Carbon/blob/main/DOCUMENTATION.md">DOCUMENTATION.md</a>
+            &middot; Source on <a href="https://github.com/Azreyo/Carbon">GitHub</a>
         </footer>
-    </div>
+    </main>
 </body>
 </html>
