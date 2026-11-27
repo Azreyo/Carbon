@@ -176,7 +176,8 @@ For HTTPS, mount your certificate and key as shown in the commented lines of `do
 | `make clean`                       | Remove object files and the binary                               |
 
 Because of `-march=native`, a binary built on one machine may not run on a CPU with fewer
-instruction set extensions. Build on the target machine, or use the Docker image.
+instruction set extensions. Build on the target machine, pass a portable target such as
+`make MARCH=x86-64-v2 MTUNE=generic`, or use the Docker image, which is built for x86-64-v2.
 
 ## Testing
 

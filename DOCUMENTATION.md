@@ -681,8 +681,9 @@ The `Dockerfile` builds in two stages on Alpine 3.19:
 The container runs as `carbon`, exposes ports 8080 and 8443, and has a health check that requests
 `http://localhost:$PORT/` every 30 seconds.
 
-`make release` uses `-march=native`, so the image is tuned for the CPU of the machine that built it.
-Build the image on, or for, the hardware it will run on.
+The image is built with `make release MARCH=x86-64-v2 MTUNE=generic`, so it runs on any x86-64 CPU
+with SSE4.2 and POPCNT (roughly 2009 onwards). For a build tuned to the build host, pass
+`--build-arg MARCH=native --build-arg MTUNE=native`.
 
 ### Entrypoint
 
@@ -956,6 +957,7 @@ Inside `server.c`, request code must use the `conn_t` helpers (`conn_read`, `con
 | `make pgo-generate` | Instrumented build for profile-guided optimisation                   |
 | `make pgo-use`      | Rebuild using collected profiles. Both PGO targets run `make clean` first, which deletes `src/bin/` where GCC writes the profile data |
 | `make clean`        | Removes `src/bin/` and `./server`                                    |
+| `MARCH=`, `MTUNE=`  | Override `-march` and `-mtune` (default `native`) for any target, e.g. `make release MARCH=x86-64-v2 MTUNE=generic` |
 | `make install-deps` | Installs build dependencies with `apt-get` (Debian and Ubuntu)       |
 
 Objects are written to `src/bin/`, the binary to `./server`. If `pkg-config` is installed it is used
@@ -1090,8 +1092,9 @@ connections.
 
 ### `Illegal instruction` on startup
 
-The binary or Docker image was built with `-march=native` on a CPU with instructions the current
-machine lacks. Rebuild on the target machine.
+The binary was built with `-march=native` on a CPU with instructions the current machine lacks.
+Rebuild on the target machine, or build with `MARCH=x86-64-v2 MTUNE=generic`. The Docker image
+targets x86-64-v2 unless it was built with `--build-arg MARCH=native`.
 
 ### Log file is not created
 

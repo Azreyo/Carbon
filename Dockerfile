@@ -19,7 +19,11 @@ WORKDIR /build
 
 COPY . .
 
-RUN make clean && make release
+# Portable CPU target so the published image runs on any x86-64-v2 CPU (2009 or newer).
+# Override with --build-arg MARCH=native --build-arg MTUNE=native for a host-tuned build.
+ARG MARCH=x86-64-v2
+ARG MTUNE=generic
+RUN make clean && make release MARCH=$MARCH MTUNE=$MTUNE
 
 
 FROM alpine:3.19
