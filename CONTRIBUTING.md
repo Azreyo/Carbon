@@ -111,7 +111,7 @@ The repository does not contain a `.clang-format` file, so follow the existing c
   `conn_send_file`, which handle both plain sockets and TLS. Do not call `send`, `recv`,
   `SSL_read` or `SSL_write` directly.
 - **Shared request logic.** URL sanitising, opening files under the web root, MIME detection, rate
-  limiting and the compression decision live in `src/http_common.h` and are used by both the
+  limiting and the compression decision are declared in `src/http_common.h` and are used by both the
   HTTP/1.1 and HTTP/2 paths. Change security checks there, not in one protocol only.
 - **Blocking calls.** Every blocking read must have a timeout. A worker blocked forever is a
   worker lost.

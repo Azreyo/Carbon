@@ -1,4 +1,5 @@
 #include "websocket.h"
+#include "logging.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,8 @@
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #define SHA1_DIGEST_LENGTH 20
+#define WS_MAX_MISSED_PINGS 2
+#define WS_READ_BUFFER_SIZE 65536
 
 // Case-insensitive substring search
 static const char* ws_stristr(const char* haystack, const char* needle)
@@ -469,4 +472,162 @@ bool ws_is_valid_utf8(const uint8_t* data, const size_t len)
         }
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Echo server
+// ---------------------------------------------------------------------------
+
+void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
+{
+    ws_connection_t ws = {.socket_fd = c->fd, .ssl = c->ssl, .is_ssl = c->ssl != NULL, .handshake_complete = true};
+
+    set_socket_timeouts(c->fd, WS_PING_INTERVAL_SEC, SEND_TIMEOUT_SEC);
+
+    size_t cap = WS_READ_BUFFER_SIZE;
+    uint8_t* buf = malloc(cap);
+    if (!buf)
+        return;
+
+    size_t len = initial_len < cap ? initial_len : cap;
+    if (len)
+        memcpy(buf, initial, len);
+
+    int missed_pings = 0;
+    uint16_t close_code = 1000;
+    bool peer_gone = false;
+
+    for (;;)
+    {
+        size_t off = 0;
+        bool done = false;
+
+        while (off < len && !done)
+        {
+            ws_frame_header_t header;
+            uint8_t* payload = NULL;
+            int consumed = ws_parse_frame(buf + off, len - off, &header, &payload);
+            if (consumed == 0)
+                break;
+            if (consumed < 0)
+            {
+                close_code = 1002;
+                done = true;
+                break;
+            }
+            off += (size_t)consumed;
+            size_t plen = (size_t)header.payload_length;
+
+            if (!header.mask)
+            {
+                close_code = 1002; // Clients must mask every frame
+                done = true;
+            }
+            else
+            {
+                switch (header.opcode)
+                {
+                case WS_OPCODE_TEXT:
+                    if (header.fin && !ws_is_valid_utf8(payload, plen))
+                    {
+                        close_code = 1007;
+                        done = true;
+                        break;
+                    }
+                    /* fall through */
+                case WS_OPCODE_BINARY:
+                case WS_OPCODE_CONTINUATION:
+                    if (ws_send_frame_ex(&ws, header.opcode, header.fin, payload, plen) != 0)
+                    {
+                        peer_gone = true;
+                        done = true;
+                    }
+                    break;
+                case WS_OPCODE_PING:
+                    if (ws_send_pong(&ws, payload, plen) != 0)
+                    {
+                        peer_gone = true;
+                        done = true;
+                    }
+                    break;
+                case WS_OPCODE_PONG:
+                    break;
+                case WS_OPCODE_CLOSE:
+                    if (plen >= 2)
+                    {
+                        uint16_t code = (uint16_t)((payload[0] << 8) | payload[1]);
+                        close_code = (code >= 1000 && code != 1005 && code != 1006) ? code : 1002;
+                    }
+                    done = true;
+                    break;
+                default:
+                    close_code = 1002;
+                    done = true;
+                    break;
+                }
+            }
+            free(payload);
+        }
+
+        if (done)
+            break;
+
+        if (off > 0)
+        {
+            memmove(buf, buf + off, len - off);
+            len -= off;
+        }
+
+        if (len == cap)
+        {
+            if (cap >= WS_MAX_FRAME_PAYLOAD + 14)
+            {
+                close_code = 1009; // Message too big
+                break;
+            }
+            size_t new_cap = cap * 2 > WS_MAX_FRAME_PAYLOAD + 14 ? WS_MAX_FRAME_PAYLOAD + 14 : cap * 2;
+            uint8_t* grown = realloc(buf, new_cap);
+            if (!grown)
+            {
+                close_code = 1011;
+                break;
+            }
+            buf = grown;
+            cap = new_cap;
+        }
+
+        if (!server_running)
+        {
+            close_code = 1001; // Going away
+            break;
+        }
+
+        ssize_t n = conn_read(c, buf + len, cap - len);
+        if (n == 0)
+        {
+            peer_gone = true;
+            break;
+        }
+        if (n < 0)
+        {
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                if (++missed_pings > WS_MAX_MISSED_PINGS || ws_send_ping(&ws) != 0)
+                {
+                    close_code = 1001;
+                    break;
+                }
+                continue;
+            }
+            peer_gone = true;
+            break;
+        }
+        missed_pings = 0;
+        len += (size_t)n;
+    }
+
+    if (!peer_gone)
+        ws_send_close(&ws, close_code);
+    free(buf);
+    LOG_DEBUG(LOG_CAT_WEBSOCKET, "WebSocket connection from %s closed (%u)", c->client_ip_str, close_code);
 }

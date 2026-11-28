@@ -168,11 +168,11 @@ For HTTPS, mount your certificate and key as shown in the commented lines of `do
 
 | Command                            | Result                                                           |
 | ---------------------------------- | ---------------------------------------------------------------- |
-| `make`                             | Optimised build (`-O3 -march=native -flto -Werror`) to `./server` |
+| `make`                             | Optimised, hardened build (`-O3 -march=native -flto -Werror`) to `./server` |
 | `make debug`                       | Debug build (`-g -O0 -DDEBUG`)                                   |
-| `make release`                     | Optimised build with `-funroll-loops` and `-ffast-math`          |
+| `make release`                     | The same flags from a clean tree, with the binary stripped       |
 | `make asan`                        | Build with AddressSanitizer and UndefinedBehaviorSanitizer       |
-| `make pgo-generate`, `make pgo-use` | Profile-guided optimisation, in two passes                      |
+| `make pgo`                         | Profile-guided build, trained by running the test suites         |
 | `make clean`                       | Remove object files and the binary                               |
 
 Because of `-march=native`, a binary built on one machine may not run on a CPU with fewer
@@ -210,11 +210,15 @@ python3 tests/smoke_test.py localhost 8080
 
 ```
 src/
-  server.c          startup, listeners, worker pool, HTTP/1.1 and WebSocket handling
+  server.c          startup, listeners, worker pool, connection dispatch
+  conn.c            socket setup and connection I/O over plain sockets or TLS
+  tls.c             OpenSSL context and session setup
+  http1.c           HTTP/1.1 request parsing and responses
   http2.c           HTTP/2 sessions on top of nghttp2
-  websocket.c       WebSocket handshake and frame encoding
+  websocket.c       WebSocket handshake, frame encoding and the echo handler
   performance.c     task queue and file cache
-  http_common.h     helpers shared by the HTTP/1.1 and HTTP/2 code paths
+  http_common.c     helpers shared by the HTTP/1.1 and HTTP/2 code paths
+  rate_limit.c      per-IP rate limiting
   config_parser.c   server.conf parser
   server_config.c   configuration defaults
   logging.c         logging and log rotation

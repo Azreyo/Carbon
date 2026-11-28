@@ -98,7 +98,7 @@ frame-ancestors 'none'; base-uri 'self'; form-action 'self';
 ```
 
 Pages that load scripts, styles or fonts from other origins will be blocked by this policy. It is
-set at compile time in `src/server.c` (`SECURITY_HEADERS`).
+set at compile time in `src/http1.c` (`SECURITY_HEADERS`).
 
 ### Build hardening
 

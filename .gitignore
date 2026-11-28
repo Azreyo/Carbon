@@ -57,6 +57,7 @@ ssl/*
 .github/*
 !.github/workflows/
 src/bin
+pgo-data
 docker-push.sh
 .idea
 error.txt

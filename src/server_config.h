@@ -31,6 +31,9 @@ typedef struct
     char ssl_key_path[256];
 } ServerConfig;
 
+// The one configuration instance (defined in server.c)
+extern ServerConfig config;
+
 int load_config(const char* filename, ServerConfig* config);
 void init_config(ServerConfig* config);
 void log_event(const char* message);

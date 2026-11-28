@@ -5,7 +5,20 @@
 #include <stdint.h>
 #include <sys/stat.h>
 
-// Helpers implemented in server.c and shared with the HTTP/2 code path.
+#include "rate_limit.h"
+
+// Request helpers shared by the HTTP/1.1 and HTTP/2 code paths
+// (implemented in http_common.c; rate limiting lives in rate_limit.c).
+
+#define MAX_URL_LENGTH 2048
+#define MIN_COMPRESS_SIZE 1024
+
+// Resolves www_path and opens the web root. Exits the process on failure.
+// Returns the canonical path of the web root.
+const char* resolve_web_root(void);
+
+// Releases the web root descriptor and the libmagic handle.
+void http_common_cleanup(void);
 
 // Returns a newly allocated, normalised path ("/a/b.html") or NULL if the
 // request target is unsafe. Query strings and fragments are dropped.
@@ -20,13 +33,14 @@ void get_mime_type(const char* filepath, char* out, size_t out_len);
 int open_static_file(const char* sanitized_url, char* filepath, size_t filepath_len,
                      struct stat* st, int* http_status);
 
-// Returns 1 if the request is allowed, 0 if the per-IP rate limit is exceeded.
-int check_rate_limit(uint32_t ip);
-
 // Returns 1 if a body of this MIME type is worth gzip-compressing.
 int should_compress(const char* mime_type);
 
 // Returns 1 if the HTTP method is one the server serves (GET or HEAD).
 int is_supported_method(const char* method);
+
+// Returns a malloc'd gzip stream of data and stores its length in
+// *compressed_size, or NULL on failure.
+unsigned char* gzip_compress(const unsigned char* data, size_t size, size_t* compressed_size);
 
 #endif

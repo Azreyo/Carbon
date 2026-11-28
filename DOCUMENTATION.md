@@ -353,7 +353,7 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
 
 - The `ETag` is the file size and modification time in hexadecimal, so it changes whenever either
   changes.
-- The security headers are fixed in the `SECURITY_HEADERS` macro in `src/server.c`. They are sent
+- The security headers are fixed in the `SECURITY_HEADERS` macro in `src/http1.c`. They are sent
   on `200` responses and on error and redirect responses, but not on `304` or on the `101`
   WebSocket handshake. `Strict-Transport-Security` is sent on plain HTTP responses too; browsers
   ignore it there.
@@ -641,7 +641,7 @@ output is a terminal.
 ```
 
 Timestamps are local time with millisecond precision. In `advanced` mode the source location
-(`server.c:1503:handle_http1`) appears before the message.
+(`http1.c:527:handle_http1`) appears before the message.
 
 Categories: `GENERAL`, `SECURITY`, `NETWORK`, `HTTP`, `SSL`, `WEBSOCKET`, `CACHE`, `PERF`.
 
@@ -790,7 +790,8 @@ int load_config(const char* filename, ServerConfig* config);
 
 ### `http_common.h`
 
-Helpers implemented in `server.c` and used by both the HTTP/1.1 and HTTP/2 code.
+Helpers implemented in `http_common.c` and `rate_limit.c` and used by both the HTTP/1.1 and
+HTTP/2 code.
 
 ```c
 char* sanitize_url(const char* url);
@@ -939,7 +940,7 @@ settings described in [Logging](#8-logging); these are not exposed in `server.co
 
 ### Connection I/O
 
-Inside `server.c`, request code must use the `conn_t` helpers (`conn_read`, `conn_write_all`,
+Request code must use the `conn_t` helpers declared in `conn.h` (`conn_read`, `conn_write_all`,
 `conn_write2`, `conn_send_file`). They choose between plain socket calls and OpenSSL based on
 `conn_t.ssl`. Do not call `send()` or `SSL_write()` directly from request handling.
 
@@ -951,13 +952,14 @@ Inside `server.c`, request code must use the `conn_t` helpers (`conn_read`, `con
 
 | Target              | Flags and effect                                                     |
 | ------------------- | -------------------------------------------------------------------- |
-| `make`              | `-O3 -march=native -mtune=native -flto -Werror`, plus hardening (`-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, PIE, full RELRO) |
+| `make`              | `-O3 -march=native -mtune=native -flto -Werror`, plus hardening (`-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, `-ftrivial-auto-var-init=zero`, `-fcf-protection=full`, PIE, full RELRO, non-executable stack). Flags the compiler does not support are skipped |
 | `make debug`        | `-g -O0 -DDEBUG`, no `-Werror`. `DEBUG` is not used by the source; for more log output use `log_mode = debug` |
-| `make release`      | Like `make` without `-Werror`, plus `-funroll-loops -finline-functions -ffast-math` |
+| `make release`      | `make clean`, then the same flags as `make`, linked with `-s` (stripped) |
 | `make asan`         | `-g -O1` with AddressSanitizer and UndefinedBehaviorSanitizer        |
-| `make pgo-generate` | Instrumented build for profile-guided optimisation                   |
-| `make pgo-use`      | Rebuild using collected profiles. Both PGO targets run `make clean` first, which deletes `src/bin/` where GCC writes the profile data |
-| `make clean`        | Removes `src/bin/` and `./server`                                    |
+| `make pgo`          | Profile-guided build in one step: instrumented build, both test suites as the training workload, then a rebuild using the profile |
+| `make pgo-generate` | Only the instrumented build. Run `./server` under your own workload and stop it with SIGTERM to write the profile to `pgo-data/` |
+| `make pgo-use`      | Rebuild using the profile in `pgo-data/`                             |
+| `make clean`        | Removes `src/bin/` and `./server`. `make pgo-clean` removes `pgo-data/` |
 | `MARCH=`, `MTUNE=`  | Override `-march` and `-mtune` (default `native`) for any target, e.g. `make release MARCH=x86-64-v2 MTUNE=generic` |
 | `make install-deps` | Installs build dependencies with `apt-get` (Debian and Ubuntu)       |
 

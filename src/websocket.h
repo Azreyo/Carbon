@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <openssl/ssl.h>
 
+#include "conn.h"
+
 // WebSocket opcodes
 #define WS_OPCODE_CONTINUATION 0x0
 #define WS_OPCODE_TEXT 0x1
@@ -55,6 +57,10 @@ int ws_send_pong(ws_connection_t* conn, const uint8_t* payload, size_t payload_l
 int ws_send_ping(ws_connection_t* conn);
 // Sends a close frame. Does not close the socket; the caller owns it.
 int ws_send_close(const ws_connection_t* conn, uint16_t status_code);
+
+// Runs the echo server on an upgraded connection until either side closes it.
+// initial holds any bytes that were read past the handshake request.
+void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len);
 
 // Helper functions
 char* ws_generate_accept_key(const char* client_key);
