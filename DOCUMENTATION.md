@@ -64,13 +64,19 @@ Listeners are IPv4 only.
 
 - One **listener thread** per port polls its socket every 250 ms, accepts connections with
   `accept4()` and pushes the socket onto a shared queue.
-- **Worker threads** take sockets off the queue and handle each connection from start to finish:
-  TLS handshake, every request on the connection, and any WebSocket or HTTP/2 session.
+- **Worker threads** take sockets off the queue and run the TLS handshake, the requests that are
+  ready on the connection, and any WebSocket or HTTP/2 session.
+- The **idle poller thread** (`src/idle.c`) holds HTTP/1.1 connections that are waiting for their
+  next request in an `epoll` set. When one becomes readable it goes back onto the queue; after
+  5 seconds without a request it is closed.
 - The **main thread** sleeps until `SIGINT` or `SIGTERM`, then shuts the server down.
 
-Because a worker stays with its connection until it closes, the number of workers is the number of
-connections Carbon serves at once. Idle keep-alive, WebSocket and HTTP/2 connections each hold a
-worker. Additional connections wait in the queue. When the queue is full, plain HTTP connections
+An HTTP/1.1 connection holds a worker only while a request is being read or answered. When no
+request is waiting, the worker waits 1 ms if no other connection is queued, then hands the
+connection to the idle poller and takes the next one. At most `max_connections` connections are
+parked at a time (fewer if the file descriptor limit is lower); beyond that a worker keeps the
+connection and blocks on it, as do WebSocket and HTTP/2 connections, which always hold a worker
+until they close. Connections that find no free worker wait in the queue. When the queue is full, plain HTTP connections
 receive `503 Service Unavailable` and are closed; HTTPS connections are closed without a response.
 
 ### Startup sequence
@@ -184,7 +190,7 @@ Each recognised key is echoed to standard output as it is read, for example
 | `enable_websocket` | boolean | `false`             | Accept WebSocket upgrades                      |
 | `server_name`      | string  | `127.0.0.1`         | Host used in the HTTPS redirect `Location`     |
 | `max_threads`      | integer | `0`                 | Worker threads; `0` or negative means automatic |
-| `max_connections`  | integer | `1024`              | Input to the rate-limit calculation            |
+| `max_connections`  | integer | `1024`              | Idle keep-alive connections kept open; input to the rate limit |
 | `www_path`         | string  | `www`               | Web root directory                             |
 | `log_file`         | string  | `log/server.log`    | Log file                                       |
 | `log_mode`         | string  | `classic`           | `off`, `classic`, `debug` or `advanced`        |
@@ -197,8 +203,9 @@ Notes:
 
 - **`max_threads`**: automatic sizing uses two threads per online CPU (eight if the CPU count is
   unavailable). Any value is capped at 64.
-- **`max_connections`** does not cap the number of open connections. It is only used when sizing the
-  per-IP rate limit. Concurrency is bounded by `max_threads`.
+- **`max_connections`** is the number of idle HTTP/1.1 keep-alive connections that may wait in the
+  idle poller, and an input to the per-IP rate limit. It does not cap the total number of open
+  connections. The number of requests handled at once is bounded by `max_threads`.
 - **`server_name`**: the shipped `server.conf` sets the placeholder `Your_domain/IP`, which produces
   a warning at startup. Set it to the host name clients use if `use_https` is enabled.
 - **`log_mode`** also accepts `0` (off) and `1`, `true` or `yes` (classic). Unrecognised values fall
@@ -1089,9 +1096,9 @@ for testing.
 
 ### Requests stall when many clients are connected
 
-Each open connection occupies a worker, including idle keep-alive, HTTP/2 and WebSocket
-connections. Raise `max_threads` (up to 64) or put a reverse proxy in front that limits idle
-connections.
+Idle HTTP/1.1 keep-alive connections do not occupy workers, but every open HTTP/2 or WebSocket
+connection does, as does a client that is slow to send its request or read the response. Raise
+`max_threads` (up to 64) or put a reverse proxy in front that limits such connections.
 
 ### `Illegal instruction` on startup
 

@@ -211,6 +211,41 @@ for s in idle:
 check(f"request served while {len(idle)} idle connections are open",
       served, f"not served within {int(time.time() - t0)}s")
 
+# Keep-alive connections that are waiting for their next request must not
+# occupy workers: with more of them open than the test server has workers, a
+# new request is still served at once, and a parked connection can be reused.
+parked = []
+for i in range(24):
+    try:
+        s = connect()
+        s.sendall(f"GET /index.html HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode())
+        head, body = recv_response(s)
+        if status_of(head) == 200:
+            parked.append(s)
+        else:
+            s.close()
+    except (socket.timeout, OSError):
+        break
+t0 = time.time()
+try:
+    head, body = get("/index.html")
+    fresh_ok = status_of(head) == 200 and time.time() - t0 < 1.0
+except (socket.timeout, ConnectionError):
+    fresh_ok = False
+check(f"new request served at once while {len(parked)} keep-alive connections are idle",
+      fresh_ok, f"took {time.time() - t0:.2f}s")
+reuse_ok = bool(parked)
+for s in parked[:3] + parked[-3:]:
+    try:
+        s.sendall(f"GET /index.html HTTP/1.1\r\nHost: {HOST}\r\n\r\n".encode())
+        head, body = recv_response(s)
+        reuse_ok = reuse_ok and status_of(head) == 200
+    except (socket.timeout, OSError):
+        reuse_ok = False
+for s in parked:
+    s.close()
+check("idle keep-alive connections can be reused", reuse_ok)
+
 # --- websocket echo -----------------------------------------------------------
 try:
     s = connect()

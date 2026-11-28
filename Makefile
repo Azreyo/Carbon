@@ -64,7 +64,7 @@ ifdef PKG_CONFIG
 endif
 
 # Source files and object files
-SRCS = src/server.c src/conn.c src/tls.c src/http1.c src/http2.c src/http_common.c \
+SRCS = src/server.c src/conn.c src/tls.c src/http1.c src/http2.c src/http_common.c src/idle.c \
        src/rate_limit.c src/websocket.c src/performance.c src/logging.c \
        src/config_parser.c src/server_config.c
 DEST = src/bin/

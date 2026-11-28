@@ -22,7 +22,8 @@ void init_task_queue(task_queue_t* queue)
     pthread_cond_init(&queue->cond, NULL);
 }
 
-bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https)
+static bool enqueue(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https, bool resumed,
+                    SSL* ssl, int requests)
 {
     connection_task_t* task = malloc(sizeof(connection_task_t));
     if (!task)
@@ -31,6 +32,9 @@ bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool i
     task->socket_fd = socket_fd;
     task->client_ip = client_ip;
     task->is_https = is_https;
+    task->resumed = resumed;
+    task->ssl = ssl;
+    task->requests = requests;
     task->next = NULL;
 
     pthread_mutex_lock(&queue->mutex);
@@ -51,11 +55,27 @@ bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool i
         queue->head = task;
     }
     queue->tail = task;
-    queue->count++;
+    __atomic_fetch_add(&queue->count, 1, __ATOMIC_RELAXED);
 
     pthread_cond_signal(&queue->cond);
     pthread_mutex_unlock(&queue->mutex);
     return true;
+}
+
+bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https)
+{
+    return enqueue(queue, socket_fd, client_ip, is_https, false, NULL, 0);
+}
+
+bool enqueue_resumed_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, SSL* ssl, int requests)
+{
+    return enqueue(queue, socket_fd, client_ip, ssl != NULL, true, ssl, requests);
+}
+
+int task_queue_length(task_queue_t* queue)
+{
+    // Read without the lock: callers only use it as a hint
+    return __atomic_load_n(&queue->count, __ATOMIC_RELAXED);
 }
 
 connection_task_t* dequeue_task(task_queue_t* queue)
@@ -75,7 +95,7 @@ connection_task_t* dequeue_task(task_queue_t* queue)
         {
             queue->tail = NULL;
         }
-        queue->count--;
+        __atomic_fetch_sub(&queue->count, 1, __ATOMIC_RELAXED);
     }
 
     pthread_mutex_unlock(&queue->mutex);
@@ -98,6 +118,8 @@ void destroy_task_queue(task_queue_t* queue)
     while (current)
     {
         connection_task_t* next = current->next;
+        if (current->ssl)
+            SSL_free(current->ssl);
         close(current->socket_fd);
         free(current);
         current = next;

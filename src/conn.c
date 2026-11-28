@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/sendfile.h>
 #include <sys/time.h>
@@ -110,6 +111,20 @@ ssize_t conn_read(conn_t* c, void* buf, size_t len)
             continue;
         return n;
     }
+}
+
+int conn_readable(conn_t* c, int timeout_ms)
+{
+    if (c->ssl && SSL_has_pending(c->ssl))
+        return 1;
+
+    struct pollfd pfd = {.fd = c->fd, .events = POLLIN, .revents = 0};
+    int rc;
+    do
+    {
+        rc = poll(&pfd, 1, timeout_ms);
+    } while (rc < 0 && errno == EINTR);
+    return rc != 0; // A poll error is reported by the read that follows
 }
 
 // Writes everything or returns -1

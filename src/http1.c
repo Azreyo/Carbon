@@ -13,6 +13,7 @@
 #include "http1.h"
 #include "server_config.h"
 #include "http_common.h"
+#include "idle.h"
 #include "websocket.h"
 #include "performance.h"
 #include "logging.h"
@@ -428,26 +429,31 @@ static int send_https_redirect(conn_t* c, const http_request_t* req, bool keep_a
 // Request loop
 // ---------------------------------------------------------------------------
 
-void handle_http1(conn_t* c)
+bool handle_http1(conn_t* c, int requests_done)
 {
     inbuf_t in;
     in.len = 0;
 
-    for (int requests = 0; requests < MAX_KEEP_ALIVE_REQUESTS && server_running; requests++)
+    for (int requests = requests_done; requests < MAX_KEEP_ALIVE_REQUESTS && server_running; requests++)
     {
+        // Nothing buffered and nothing on the wire: wait for the next request
+        // in the idle poller instead of blocking this worker
+        if (in.len == 0 && !conn_readable(c, idle_linger_ms()) && idle_park(c, requests))
+            return true;
+
         ssize_t header_len = read_request_headers(c, &in);
         if (header_len == 0)
-            return;
+            return false;
         if (header_len == -2)
         {
             send_status_response(c, 431, false, false, NULL);
-            return;
+            return false;
         }
         if (header_len < 0)
         {
             if (in.len > 0)
                 send_status_response(c, 408, false, false, NULL);
-            return;
+            return false;
         }
 
         // Tolerate blank lines before the request line
@@ -474,7 +480,7 @@ void handle_http1(conn_t* c)
             int status = parse_rc == -2 ? 505 : parse_rc == -3 ? 414 : 400;
             send_status_response(c, status, false, false, NULL);
             LOG_INFO(LOG_CAT_HTTP, "%s malformed request -> %d", c->client_ip_str, status);
-            return;
+            return false;
         }
 
         bool keep_alive = req.keep_alive && requests + 1 < MAX_KEEP_ALIVE_REQUESTS;
@@ -494,7 +500,7 @@ void handle_http1(conn_t* c)
             {
                 send_status_response(c, 400, false, false, NULL);
             }
-            return;
+            return false;
         }
 
         if (!is_supported_method(req.method))
@@ -527,6 +533,7 @@ void handle_http1(conn_t* c)
         LOG_INFO(LOG_CAT_HTTP, "%s \"%s %s\" %d", c->client_ip_str, req.method, req.target, status);
 
         if (!keep_alive)
-            return;
+            return false;
     }
+    return false;
 }

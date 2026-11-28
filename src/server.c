@@ -21,6 +21,7 @@
 #include "http1.h"
 #include "http2.h"
 #include "http_common.h"
+#include "idle.h"
 #include "performance.h"
 #include "logging.h"
 
@@ -41,6 +42,17 @@ static int num_worker_threads = 0;
 // ---------------------------------------------------------------------------
 // Connection handling
 // ---------------------------------------------------------------------------
+
+static void close_connection(conn_t* c)
+{
+    if (c->ssl)
+    {
+        SSL_shutdown(c->ssl);
+        SSL_free(c->ssl);
+        c->ssl = NULL;
+    }
+    close(c->fd);
+}
 
 static void handle_connection(conn_t* c, bool is_https)
 {
@@ -84,20 +96,13 @@ static void handle_connection(conn_t* c, bool is_https)
                 http2_handle_connection(&h2, &server_running);
                 http2_session_cleanup(&h2);
             }
-            goto done;
+            close_connection(c);
+            return;
         }
     }
 
-    handle_http1(c);
-
-done:
-    if (c->ssl)
-    {
-        SSL_shutdown(c->ssl);
-        SSL_free(c->ssl);
-        c->ssl = NULL;
-    }
-    close(c->fd);
+    if (!handle_http1(c, 0))
+        close_connection(c);
 }
 
 // ---------------------------------------------------------------------------
@@ -114,12 +119,16 @@ static void* worker_thread(void* arg)
         if (!task)
             break;
 
-        conn_t c = {.fd = task->socket_fd, .ssl = NULL, .client_ip = task->client_ip};
+        conn_t c = {.fd = task->socket_fd, .ssl = task->ssl, .client_ip = task->client_ip};
         bool is_https = task->is_https;
+        bool resumed = task->resumed;
+        int requests = task->requests;
         free(task);
 
         if (!server_running)
         {
+            if (c.ssl)
+                SSL_free(c.ssl);
             close(c.fd);
             continue;
         }
@@ -127,7 +136,10 @@ static void* worker_thread(void* arg)
         inet_ntop(AF_INET, &c.client_ip, c.client_ip_str, sizeof(c.client_ip_str));
 
         __atomic_store_n(&worker_current_fd[id], c.fd, __ATOMIC_SEQ_CST);
-        handle_connection(&c, is_https);
+        if (!resumed)
+            handle_connection(&c, is_https);
+        else if (!handle_http1(&c, requests))
+            close_connection(&c);
         __atomic_store_n(&worker_current_fd[id], -1, __ATOMIC_SEQ_CST);
     }
 
@@ -276,6 +288,7 @@ static void shutdown_server(void)
     server_running = 0;
 
     cleanup_thread_pool();
+    idle_shutdown();
 
     if (http_socket != -1)
     {
@@ -370,6 +383,8 @@ int main(int argc, char** argv)
     }
 
     initialize_thread_pool();
+    if (idle_init(&worker_queue) != 0)
+        LOG_WARN(LOG_CAT_NETWORK, "Idle poller unavailable; keep-alive connections will hold workers");
 
     listener_args_t http_args = {.listen_fd = http_socket, .is_https = false};
     listener_args_t https_args = {.listen_fd = https_socket, .is_https = true};

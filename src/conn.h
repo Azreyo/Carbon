@@ -36,6 +36,10 @@ int create_listener(int port);
 // Returns bytes read, 0 on EOF, -1 on error (errno == EAGAIN on timeout).
 ssize_t conn_read(conn_t* c, void* buf, size_t len);
 
+// Returns 1 if a read would not block (data, EOF or error pending), waiting
+// up to timeout_ms for that to become true; 0 otherwise.
+int conn_readable(conn_t* c, int timeout_ms);
+
 // Writes everything or returns -1.
 int conn_write_all(conn_t* c, const void* buf, size_t len);
 

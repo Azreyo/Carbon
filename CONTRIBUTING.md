@@ -187,7 +187,7 @@ request.
 - Unit tests for the parser, URL sanitising and WebSocket framing
 - IPv6 support
 - Range requests (`206 Partial Content`) and `If-Modified-Since`
-- Non-blocking connection handling, so idle connections stop occupying worker threads
+- Non-blocking handling of WebSocket and HTTP/2 connections, so they stop occupying worker threads
 - Portability beyond Linux
 
 ## License

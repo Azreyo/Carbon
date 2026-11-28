@@ -8,15 +8,20 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <openssl/ssl.h>
 
 #define WORKER_QUEUE_SIZE 2048
 
-// Connection task queue (listeners push accepted sockets, workers pop them)
+// Connection task queue. Listeners push accepted sockets and the idle poller
+// pushes keep-alive connections that became readable; workers pop them.
 typedef struct connection_task_t
 {
     int socket_fd;
     uint32_t client_ip; // IPv4 address in network byte order
     bool is_https;
+    bool resumed; // A keep-alive connection coming back from the idle poller
+    SSL* ssl;     // Established TLS session of a resumed connection, or NULL
+    int requests; // Requests already served on a resumed connection
     struct connection_task_t* next;
 } connection_task_t;
 
@@ -33,6 +38,10 @@ typedef struct
 void init_task_queue(task_queue_t* queue);
 // Returns false (and does not take ownership of the socket) when the queue is full.
 bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https);
+// Same for a connection returning from the idle poller. ssl is NULL for plain HTTP.
+bool enqueue_resumed_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, SSL* ssl, int requests);
+// Number of tasks waiting for a worker.
+int task_queue_length(task_queue_t* queue);
 // Blocks until a task is available; returns NULL once the queue is shutting down.
 connection_task_t* dequeue_task(task_queue_t* queue);
 // Wakes every blocked dequeue_task() caller and makes them return NULL.
