@@ -45,7 +45,15 @@ jobs:
       UBSAN_OPTIONS: print_stacktrace=1
       TSAN_OPTIONS: second_deadlock_stack=1
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the repository
+        # Plain git: the repository only allows actions it owns
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -72,7 +80,15 @@ jobs:
         --errors-for-leak-kinds=definite,indirect --num-callers=30
       CARBON_STRESS_ARGS: --seconds 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the repository
+        # Plain git: the repository only allows actions it owns
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -91,7 +107,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out the repository
+        # Plain git: the repository only allows actions it owns
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - name: Install dependencies
         run: |
           sudo apt-get update
