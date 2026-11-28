@@ -22,19 +22,13 @@ void init_task_queue(task_queue_t* queue)
     pthread_cond_init(&queue->cond, NULL);
 }
 
-static bool enqueue(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https, bool resumed,
-                    SSL* ssl, int requests)
+static bool enqueue(task_queue_t* queue, const connection_task_t* src)
 {
     connection_task_t* task = malloc(sizeof(connection_task_t));
     if (!task)
         return false;
 
-    task->socket_fd = socket_fd;
-    task->client_ip = client_ip;
-    task->is_https = is_https;
-    task->resumed = resumed;
-    task->ssl = ssl;
-    task->requests = requests;
+    *task = *src;
     task->next = NULL;
 
     pthread_mutex_lock(&queue->mutex);
@@ -59,17 +53,20 @@ static bool enqueue(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool
 
     pthread_cond_signal(&queue->cond);
     pthread_mutex_unlock(&queue->mutex);
+
     return true;
 }
 
 bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https)
 {
-    return enqueue(queue, socket_fd, client_ip, is_https, false, NULL, 0);
+    connection_task_t task = {
+        .socket_fd = socket_fd, .client_ip = client_ip, .is_https = is_https, .kind = TASK_NEW};
+    return enqueue(queue, &task);
 }
 
-bool enqueue_resumed_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, SSL* ssl, int requests)
+bool enqueue_resumed_task(task_queue_t* queue, const connection_task_t* resumed)
 {
-    return enqueue(queue, socket_fd, client_ip, ssl != NULL, true, ssl, requests);
+    return enqueue(queue, resumed);
 }
 
 int task_queue_length(task_queue_t* queue)
@@ -118,6 +115,8 @@ void destroy_task_queue(task_queue_t* queue)
     while (current)
     {
         connection_task_t* next = current->next;
+        if (current->state && current->state_free)
+            current->state_free(current->state);
         if (current->ssl)
             SSL_free(current->ssl);
         close(current->socket_fd);

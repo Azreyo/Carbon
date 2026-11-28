@@ -20,6 +20,7 @@
 #include "tls.h"
 #include "http1.h"
 #include "http2.h"
+#include "websocket.h"
 #include "http_common.h"
 #include "idle.h"
 #include "performance.h"
@@ -54,7 +55,9 @@ static void close_connection(conn_t* c)
     close(c->fd);
 }
 
-static void handle_connection(conn_t* c, bool is_https)
+// Serves a freshly accepted connection. Returns true if it was handed to the
+// idle poller, false if the caller must close it.
+static bool handle_connection(conn_t* c, bool is_https)
 {
     configure_client_socket(c->fd);
 
@@ -64,8 +67,7 @@ static void handle_connection(conn_t* c, bool is_https)
         if (!c->ssl)
         {
             LOG_ERROR(LOG_CAT_SSL, "SSL_new failed");
-            close(c->fd);
-            return;
+            return false;
         }
 
         set_socket_timeouts(c->fd, TLS_HANDSHAKE_TIMEOUT_SEC, SEND_TIMEOUT_SEC);
@@ -73,9 +75,8 @@ static void handle_connection(conn_t* c, bool is_https)
         {
             LOG_DEBUG(LOG_CAT_SSL, "TLS handshake with %s failed", c->client_ip_str);
             ERR_clear_error();
-            SSL_free(c->ssl);
-            close(c->fd);
-            return;
+            SSL_set_quiet_shutdown(c->ssl, 1);
+            return false;
         }
         set_socket_timeouts(c->fd, KEEP_ALIVE_TIMEOUT_SEC, SEND_TIMEOUT_SEC);
 
@@ -89,20 +90,15 @@ static void handle_connection(conn_t* c, bool is_https)
             if (flags != -1)
                 fcntl(c->fd, F_SETFL, flags | O_NONBLOCK);
 
-            http2_session_t h2;
-            if (http2_session_init(&h2, c->fd, c->ssl, c->client_ip) == 0)
-            {
-                LOG_DEBUG(LOG_CAT_HTTP, "%s HTTP/2 session started", c->client_ip_str);
-                http2_handle_connection(&h2, &server_running);
-                http2_session_cleanup(&h2);
-            }
-            close_connection(c);
-            return;
+            http2_session_t* h2 = http2_session_new(c->fd, c->ssl, c->client_ip);
+            if (!h2)
+                return false;
+            LOG_DEBUG(LOG_CAT_HTTP, "%s HTTP/2 session started", c->client_ip_str);
+            return http2_serve(c, h2, false);
         }
     }
 
-    if (!handle_http1(c, 0))
-        close_connection(c);
+    return handle_http1(c, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -121,12 +117,13 @@ static void* worker_thread(void* arg)
 
         conn_t c = {.fd = task->socket_fd, .ssl = task->ssl, .client_ip = task->client_ip};
         bool is_https = task->is_https;
-        bool resumed = task->resumed;
-        int requests = task->requests;
+        connection_task_t t = *task;
         free(task);
 
         if (!server_running)
         {
+            if (t.state && t.state_free)
+                t.state_free(t.state);
             if (c.ssl)
                 SSL_free(c.ssl);
             close(c.fd);
@@ -136,9 +133,23 @@ static void* worker_thread(void* arg)
         inet_ntop(AF_INET, &c.client_ip, c.client_ip_str, sizeof(c.client_ip_str));
 
         __atomic_store_n(&worker_current_fd[id], c.fd, __ATOMIC_SEQ_CST);
-        if (!resumed)
-            handle_connection(&c, is_https);
-        else if (!handle_http1(&c, requests))
+        bool parked;
+        switch (t.kind)
+        {
+        case TASK_HTTP1:
+            parked = handle_http1(&c, t.requests);
+            break;
+        case TASK_WEBSOCKET:
+            parked = ws_resume(&c, t.state, t.timed_out);
+            break;
+        case TASK_HTTP2:
+            parked = http2_resume(&c, t.state, t.timed_out);
+            break;
+        default:
+            parked = handle_connection(&c, is_https);
+            break;
+        }
+        if (!parked)
             close_connection(&c);
         __atomic_store_n(&worker_current_fd[id], -1, __ATOMIC_SEQ_CST);
     }

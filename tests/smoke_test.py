@@ -280,6 +280,55 @@ try:
 except (socket.timeout, ConnectionError) as e:
     check("websocket upgrade + text echo", False, str(e))
 
+# WebSocket connections that are waiting for a frame must not occupy workers:
+# with more of them open than the test server has workers, a new request is
+# still served at once and every connection still echoes.
+def ws_open():
+    s = connect()
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(
+        f"GET / HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+    )
+    head, _ = recv_response(s)
+    if status_of(head) != 101:
+        s.close()
+        return None
+    return s
+
+
+def ws_echo(s, msg):
+    mask = os.urandom(4)
+    s.sendall(bytes([0x82, 0x80 | len(msg)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(msg)))
+    reply = b""
+    while len(reply) < 2 + len(msg):
+        chunk = s.recv(1024)
+        if not chunk:
+            break
+        reply += chunk
+    return reply == bytes([0x82, len(msg)]) + msg
+
+
+try:
+    idle_ws = []
+    for i in range(12):
+        s = ws_open()
+        if s is None:
+            break
+        idle_ws.append(s)
+    if idle_ws:
+        time.sleep(0.2)
+        t0 = time.time()
+        head, body = get("/index.html")
+        check(f"new request served at once while {len(idle_ws)} WebSocket connections are idle",
+              status_of(head) == 200 and time.time() - t0 < 1.0, f"took {time.time() - t0:.2f}s")
+        check("idle WebSocket connections still echo",
+              all(ws_echo(s, b"ping %d" % i) and ws_echo(s, b"again") for i, s in enumerate(idle_ws)))
+    for s in idle_ws:
+        s.close()
+except (socket.timeout, OSError) as e:
+    check("idle WebSocket connections", False, str(e))
+
 # --- methods ----------------------------------------------------------------
 head, body = raw_request(f"HEAD /index.html HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n".encode())
 check("HEAD returns 200 with empty body", status_of(head) == 200 and body == b"", head[:80])

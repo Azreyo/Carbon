@@ -64,20 +64,34 @@ Listeners are IPv4 only.
 
 - One **listener thread** per port polls its socket every 250 ms, accepts connections with
   `accept4()` and pushes the socket onto a shared queue.
-- **Worker threads** take sockets off the queue and run the TLS handshake, the requests that are
-  ready on the connection, and any WebSocket or HTTP/2 session.
-- The **idle poller thread** (`src/idle.c`) holds HTTP/1.1 connections that are waiting for their
-  next request in an `epoll` set. When one becomes readable it goes back onto the queue; after
-  5 seconds without a request it is closed.
+- **Worker threads** take connections off the queue and do whatever work is ready on them: the
+  TLS handshake, HTTP/1.1 requests, WebSocket frames, HTTP/2 frames.
+- The **idle poller thread** (`src/idle.c`) holds connections that have nothing to do in an
+  `epoll` set: HTTP/1.1 connections between requests, WebSocket connections between frames, and
+  HTTP/2 connections that are waiting for the client to send something or to read what it was
+  sent. When the socket is ready the connection goes back onto the queue.
 - The **main thread** sleeps until `SIGINT` or `SIGTERM`, then shuts the server down.
 
-An HTTP/1.1 connection holds a worker only while a request is being read or answered. When no
-request is waiting, the worker waits 1 ms if no other connection is queued, then hands the
-connection to the idle poller and takes the next one. At most `max_connections` connections are
-parked at a time (fewer if the file descriptor limit is lower); beyond that a worker keeps the
-connection and blocks on it, as do WebSocket and HTTP/2 connections, which always hold a worker
-until they close. Connections that find no free worker wait in the queue. When the queue is full, plain HTTP connections
-receive `503 Service Unavailable` and are closed; HTTPS connections are closed without a response.
+A connection holds a worker only while there is work to do on it. When there is none, the worker
+waits 1 ms if no other connection is queued, then hands the connection to the idle poller and
+takes the next one. The number of workers therefore limits how many requests are processed at the
+same moment, not how many connections are open. What the poller does when a parked connection
+stays idle depends on the protocol:
+
+| Protocol  | Idle time | Action                                                        |
+| --------- | --------- | ------------------------------------------------------------- |
+| HTTP/1.1  | 5 s       | The poller closes the connection                              |
+| WebSocket | 30 s      | A worker sends a ping, or closes after two unanswered pings   |
+| HTTP/2    | 30 s      | A worker sends `GOAWAY` and closes the connection             |
+
+At most `max_connections` connections are parked at a time (fewer if the file descriptor limit is
+lower); beyond that a worker keeps the connection and blocks on it. Three cases still hold a
+worker: a TLS handshake in progress, an HTTP/1.1 client that sends its request slowly (up to
+10 seconds), and an HTTP/1.1 client that reads a response slowly.
+
+Connections that find no free worker wait in the queue. When the queue is full, plain HTTP
+connections receive `503 Service Unavailable` and are closed; HTTPS connections are closed without
+a response.
 
 ### Startup sequence
 
@@ -108,10 +122,11 @@ interval, and `shutdown_server()` then:
 1. marks the queue as shutting down, which wakes idle workers;
 2. calls `shutdown(2)` on the socket each busy worker is serving, so workers blocked in a read
    return at once instead of waiting for a timeout;
-3. joins all workers, then closes the listening sockets, unmaps the cache and frees the TLS context.
+3. joins all workers, stops the idle poller and closes every connection parked in it, then closes
+   the listening sockets, unmaps the cache and frees the TLS context.
 
-Because of step 2, open connections are cut off: HTTP/2 clients do not receive `GOAWAY`, and
-WebSocket clients usually do not receive a close frame.
+Open connections are cut off: HTTP/2 clients do not receive `GOAWAY`, and WebSocket clients
+usually do not receive a close frame.
 
 ### Timeouts
 
@@ -190,7 +205,7 @@ Each recognised key is echoed to standard output as it is read, for example
 | `enable_websocket` | boolean | `false`             | Accept WebSocket upgrades                      |
 | `server_name`      | string  | `127.0.0.1`         | Host used in the HTTPS redirect `Location`     |
 | `max_threads`      | integer | `0`                 | Worker threads; `0` or negative means automatic |
-| `max_connections`  | integer | `1024`              | Idle keep-alive connections kept open; input to the rate limit |
+| `max_connections`  | integer | `1024`              | Idle connections kept open; input to the rate limit |
 | `www_path`         | string  | `www`               | Web root directory                             |
 | `log_file`         | string  | `log/server.log`    | Log file                                       |
 | `log_mode`         | string  | `classic`           | `off`, `classic`, `debug` or `advanced`        |
@@ -204,7 +219,7 @@ Notes:
 - **`max_threads`**: automatic sizing uses two threads per online CPU (eight if the CPU count is
   unavailable). Any value is capped at 64.
 - **`max_connections`** is the number of idle HTTP/1.1 keep-alive connections that may wait in the
-  idle poller, and an input to the per-IP rate limit. It does not cap the total number of open
+  idle poller (HTTP/1.1, WebSocket and HTTP/2 together), and an input to the per-IP rate limit. It does not cap the total number of open
   connections. The number of requests handled at once is bounded by `max_threads`.
 - **`server_name`**: the shipped `server.conf` sets the placeholder `Your_domain/IP`, which produces
   a warning at startup. Set it to the host name clients use if `use_https` is enabled.
@@ -513,8 +528,10 @@ callback that selects `h2` if the client offers it and `http/1.1` otherwise. Cle
 | `INITIAL_WINDOW_SIZE`     | 65535  |
 | `MAX_HEADER_LIST_SIZE`    | 16384  |
 
-The session runs on the connection's worker thread with a non-blocking socket. After 30 seconds
-without activity the server sends `GOAWAY` and closes the connection.
+The socket is non-blocking. A worker runs the session while frames can be read or written and
+hands the connection to the idle poller whenever the socket is not ready, including in the middle
+of a download when the client is slow to read. After 30 seconds without activity the server sends
+`GOAWAY` and closes the connection.
 
 ### Differences from HTTP/1.1
 
@@ -592,8 +609,9 @@ text messages are echoed without UTF-8 validation.
 
 ### Idle connections
 
-If nothing is received for 30 seconds, the server sends a ping. After two unanswered pings, the
-next timeout closes the connection with `1001`, about 90 seconds after the last data.
+Between frames the connection waits in the idle poller and does not occupy a worker. If nothing
+is received for 30 seconds, the server sends a ping. After two unanswered pings, the next timeout
+closes the connection with `1001`, about 90 seconds after the last data.
 
 ### Close codes sent by the server
 
@@ -861,18 +879,24 @@ void cleanup_mmap_cache(void);
 ### `http2.h`
 
 ```c
-int http2_session_init(http2_session_t* session, int client_socket, SSL* ssl, uint32_t client_ip);
-void http2_handle_connection(http2_session_t* session, volatile sig_atomic_t* running);
-void http2_session_cleanup(http2_session_t* session);
+http2_session_t* http2_session_new(int client_socket, SSL* ssl, uint32_t client_ip);
+bool http2_serve(conn_t* c, http2_session_t* session, bool timed_out);
+bool http2_resume(conn_t* c, void* state, bool timed_out);
+void http2_session_free(void* state);
 int alpn_select_proto_cb(SSL* ssl, const unsigned char** out, unsigned char* outlen,
                          const unsigned char* in, unsigned int inlen, void* arg);
 ```
 
-- `http2_session_init()` creates the nghttp2 server session and queues the initial `SETTINGS`.
-  Returns `0` on success, `-1` on error.
-- `http2_handle_connection()` serves the connection until the peer closes it, an error occurs, the
-  idle timeout expires or `*running` becomes `0`. The socket must be non-blocking.
-- `http2_session_cleanup()` frees the nghttp2 session. It does not close the socket or free `ssl`.
+- `http2_session_new()` allocates the session, creates the nghttp2 server session and queues the
+  initial `SETTINGS`. Returns `NULL` on error. The socket must be non-blocking.
+- `http2_serve()` runs the session while the socket is ready. It returns `true` when the connection
+  was handed to the idle poller, which then owns the socket, the TLS session and the HTTP/2
+  session. It returns `false` when the session is over; the session has been freed and the caller
+  closes the connection.
+- `http2_resume()` continues a connection coming back from the idle poller. With `timed_out` set it
+  sends `GOAWAY` and ends the session.
+- `http2_session_free()` frees the session and any streams still open on it. It does not close the
+  socket or free `ssl`.
 - `alpn_select_proto_cb()` is the OpenSSL ALPN callback; it prefers `h2`.
 
 ### `websocket.h`
@@ -1096,9 +1120,11 @@ for testing.
 
 ### Requests stall when many clients are connected
 
-Idle HTTP/1.1 keep-alive connections do not occupy workers, but every open HTTP/2 or WebSocket
-connection does, as does a client that is slow to send its request or read the response. Raise
-`max_threads` (up to 64) or put a reverse proxy in front that limits such connections.
+Idle connections of any protocol do not occupy workers, up to `max_connections` of them. A worker
+is still held by a TLS handshake in progress and by an HTTP/1.1 client that is slow to send its
+request or read the response. If you have more idle connections than `max_connections`, raise it
+(and the file descriptor limit); otherwise raise `max_threads` (up to 64) or put a reverse proxy
+in front.
 
 ### `Illegal instruction` on startup
 

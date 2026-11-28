@@ -58,9 +58,16 @@ int ws_send_ping(ws_connection_t* conn);
 // Sends a close frame. Does not close the socket; the caller owns it.
 int ws_send_close(const ws_connection_t* conn, uint16_t status_code);
 
-// Runs the echo server on an upgraded connection until either side closes it.
-// initial holds any bytes that were read past the handshake request.
-void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len);
+// Runs the echo server on an upgraded connection. initial holds any bytes
+// that were read past the handshake request. Between frames the connection
+// waits in the idle poller (idle.h) rather than on a worker.
+//
+// Both return false when the connection is finished and the caller must close
+// it, and true when the idle poller has taken it over.
+bool handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len);
+// Continues a connection coming back from the idle poller. state is the value
+// the poller was given; timed_out means a ping interval passed without data.
+bool ws_resume(conn_t* c, void* state, bool timed_out);
 
 // Helper functions
 char* ws_generate_accept_key(const char* client_key);

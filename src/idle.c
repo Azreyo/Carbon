@@ -18,15 +18,13 @@
 #define IDLE_LINGER_MS 1
 #define IDLE_FD_RESERVE 64 // Descriptors kept free for listeners, files and active requests
 
-// A parked connection. The list is ordered by deadline because every entry
-// gets the same timeout, so expiry only ever looks at the head.
+// A parked connection. There is one list per kind; every entry of a kind gets
+// the same timeout, so each list is ordered by deadline and expiry only ever
+// looks at the heads.
 typedef struct idle_conn_t
 {
-    int fd;
-    SSL* ssl;
-    uint32_t client_ip;
-    int requests;
-    time_t deadline; // CLOCK_MONOTONIC seconds
+    connection_task_t task; // What to enqueue when the connection is resumed
+    time_t deadline;        // CLOCK_MONOTONIC seconds
     struct idle_conn_t* prev;
     struct idle_conn_t* next;
 } idle_conn_t;
@@ -37,10 +35,23 @@ static bool poller_started = false;
 static task_queue_t* resume_queue = NULL;
 
 static pthread_mutex_t idle_mutex = PTHREAD_MUTEX_INITIALIZER;
-static idle_conn_t* idle_head = NULL;
-static idle_conn_t* idle_tail = NULL;
+static idle_conn_t* idle_head[TASK_KINDS];
+static idle_conn_t* idle_tail[TASK_KINDS];
 static int idle_count = 0;
 static int idle_limit = 0;
+
+static int idle_timeout_sec(task_kind_t kind)
+{
+    switch (kind)
+    {
+    case TASK_WEBSOCKET:
+        return WS_PING_INTERVAL_SEC;
+    case TASK_HTTP2:
+        return HTTP2_IDLE_TIMEOUT_SEC;
+    default:
+        return KEEP_ALIVE_TIMEOUT_SEC;
+    }
+}
 
 static time_t monotonic_seconds(void)
 {
@@ -52,57 +63,85 @@ static time_t monotonic_seconds(void)
 // Must be called with idle_mutex held.
 static void unlink_entry(idle_conn_t* e)
 {
+    task_kind_t kind = e->task.kind;
     if (e->prev)
         e->prev->next = e->next;
     else
-        idle_head = e->next;
+        idle_head[kind] = e->next;
     if (e->next)
         e->next->prev = e->prev;
     else
-        idle_tail = e->prev;
+        idle_tail[kind] = e->prev;
     e->prev = e->next = NULL;
     idle_count--;
 }
 
-// Closes a connection nobody is waiting on. No close_notify is sent: the
-// poller thread must never block on a peer.
+// Closes a connection nobody is waiting on. No close_notify, WebSocket close
+// frame or GOAWAY is sent: the poller thread must never block on a peer.
 static void discard_entry(idle_conn_t* e)
 {
-    if (e->ssl)
+    if (e->task.state && e->task.state_free)
+        e->task.state_free(e->task.state);
+    if (e->task.ssl)
     {
-        SSL_set_quiet_shutdown(e->ssl, 1);
-        SSL_free(e->ssl);
+        SSL_set_quiet_shutdown(e->task.ssl, 1);
+        SSL_free(e->task.ssl);
     }
-    close(e->fd);
+    close(e->task.socket_fd);
     free(e);
 }
 
-static void resume_entry(idle_conn_t* e, uint32_t events)
+// Gives the connection back to the workers.
+static void resume_entry(idle_conn_t* e, bool timed_out)
 {
-    // A plain FIN with nothing to read needs no worker
-    if (!(events & EPOLLIN) || (events & (EPOLLERR | EPOLLHUP)))
+    e->task.timed_out = timed_out;
+    if (!enqueue_resumed_task(resume_queue, &e->task))
+    {
+        if (server_running)
+            LOG_WARN(LOG_CAT_NETWORK, "Worker queue full, dropping idle connection");
+        discard_entry(e);
+        return;
+    }
+    free(e);
+}
+
+static void handle_event(idle_conn_t* e, uint32_t events)
+{
+    if ((events & (EPOLLERR | EPOLLHUP)) || !(events & (EPOLLIN | EPOLLOUT)))
     {
         discard_entry(e);
         return;
     }
-    if (!e->ssl)
+    // A plain FIN with nothing to read needs no worker
+    if (!e->task.ssl && (events & EPOLLIN))
     {
         char probe;
-        ssize_t n = recv(e->fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+        ssize_t n = recv(e->task.socket_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
         {
             discard_entry(e);
             return;
         }
     }
+    resume_entry(e, false);
+}
 
-    if (!enqueue_resumed_task(resume_queue, e->fd, e->client_ip, e->ssl, e->requests))
+// Removes and returns the first expired entry, or NULL.
+static idle_conn_t* pop_expired(time_t now)
+{
+    idle_conn_t* e = NULL;
+    pthread_mutex_lock(&idle_mutex);
+    for (int kind = 0; kind < TASK_KINDS && !e; kind++)
     {
-        LOG_WARN(LOG_CAT_NETWORK, "Worker queue full, dropping keep-alive connection");
-        discard_entry(e);
-        return;
+        if (idle_head[kind] && idle_head[kind]->deadline <= now)
+        {
+            e = idle_head[kind];
+            unlink_entry(e);
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->task.socket_fd, NULL);
+        }
     }
-    free(e);
+    pthread_mutex_unlock(&idle_mutex);
+    return e;
 }
 
 static void* idle_poller(void* arg)
@@ -126,26 +165,21 @@ static void* idle_poller(void* arg)
             idle_conn_t* e = events[i].data.ptr;
             pthread_mutex_lock(&idle_mutex);
             unlink_entry(e);
-            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->fd, NULL);
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->task.socket_fd, NULL);
             pthread_mutex_unlock(&idle_mutex);
-            resume_entry(e, events[i].events);
+            handle_event(e, events[i].events);
         }
 
-        // Expire connections that stayed idle for the whole keep-alive timeout
+        // Idle HTTP/1.1 connections are closed. WebSocket and HTTP/2
+        // connections go back to a worker, which sends a ping or GOAWAY.
         time_t now = monotonic_seconds();
-        for (;;)
+        idle_conn_t* e;
+        while ((e = pop_expired(now)) != NULL)
         {
-            pthread_mutex_lock(&idle_mutex);
-            idle_conn_t* e = idle_head;
-            if (!e || e->deadline > now)
-            {
-                pthread_mutex_unlock(&idle_mutex);
-                break;
-            }
-            unlink_entry(e);
-            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->fd, NULL);
-            pthread_mutex_unlock(&idle_mutex);
-            discard_entry(e);
+            if (e->task.kind == TASK_HTTP1)
+                discard_entry(e);
+            else
+                resume_entry(e, true);
         }
     }
     return NULL;
@@ -185,38 +219,44 @@ int idle_linger_ms(void)
     return task_queue_length(resume_queue) == 0 ? IDLE_LINGER_MS : 0;
 }
 
-bool idle_park(const conn_t* c, int requests)
+bool idle_park(const conn_t* c, task_kind_t kind, bool want_write, int requests, void* state,
+               void (*state_free)(void*))
 {
     if (!poller_started || !server_running)
         return false;
 
-    idle_conn_t* e = malloc(sizeof(*e));
+    idle_conn_t* e = calloc(1, sizeof(*e));
     if (!e)
         return false;
-    e->fd = c->fd;
-    e->ssl = c->ssl;
-    e->client_ip = c->client_ip;
-    e->requests = requests;
-    e->deadline = monotonic_seconds() + KEEP_ALIVE_TIMEOUT_SEC;
-    e->next = NULL;
+    e->task.socket_fd = c->fd;
+    e->task.client_ip = c->client_ip;
+    e->task.is_https = c->ssl != NULL;
+    e->task.kind = kind;
+    e->task.ssl = c->ssl;
+    e->task.requests = requests;
+    e->task.state = state;
+    e->task.state_free = state_free;
+    e->deadline = monotonic_seconds() + idle_timeout_sec(kind);
 
     struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT, .data.ptr = e};
+    if (want_write)
+        ev.events |= EPOLLOUT;
 
     // The entry is registered under the lock: once epoll knows it, the poller
     // may resume or expire it at any moment and must find it in the list.
     pthread_mutex_lock(&idle_mutex);
-    if (idle_count >= idle_limit || epoll_ctl(epoll_fd, EPOLL_CTL_ADD, e->fd, &ev) != 0)
+    if (idle_count >= idle_limit || epoll_ctl(epoll_fd, EPOLL_CTL_ADD, c->fd, &ev) != 0)
     {
         pthread_mutex_unlock(&idle_mutex);
         free(e);
         return false;
     }
-    e->prev = idle_tail;
-    if (idle_tail)
-        idle_tail->next = e;
+    e->prev = idle_tail[kind];
+    if (idle_tail[kind])
+        idle_tail[kind]->next = e;
     else
-        idle_head = e;
-    idle_tail = e;
+        idle_head[kind] = e;
+    idle_tail[kind] = e;
     idle_count++;
     pthread_mutex_unlock(&idle_mutex);
     return true;
@@ -230,18 +270,21 @@ void idle_shutdown(void)
         poller_started = false;
     }
 
-    pthread_mutex_lock(&idle_mutex);
-    idle_conn_t* e = idle_head;
-    idle_head = idle_tail = NULL;
-    idle_count = 0;
-    pthread_mutex_unlock(&idle_mutex);
-
-    while (e)
+    for (int kind = 0; kind < TASK_KINDS; kind++)
     {
-        idle_conn_t* next = e->next;
-        discard_entry(e);
-        e = next;
+        pthread_mutex_lock(&idle_mutex);
+        idle_conn_t* e = idle_head[kind];
+        idle_head[kind] = idle_tail[kind] = NULL;
+        pthread_mutex_unlock(&idle_mutex);
+
+        while (e)
+        {
+            idle_conn_t* next = e->next;
+            discard_entry(e);
+            e = next;
+        }
     }
+    idle_count = 0;
 
     if (epoll_fd != -1)
     {

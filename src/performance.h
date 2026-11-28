@@ -12,16 +12,30 @@
 
 #define WORKER_QUEUE_SIZE 2048
 
+// What a worker has to do with a task
+typedef enum
+{
+    TASK_NEW = 0,   // Freshly accepted socket
+    TASK_HTTP1,     // HTTP/1.1 connection coming back from the idle poller
+    TASK_WEBSOCKET, // WebSocket connection coming back from the idle poller
+    TASK_HTTP2,     // HTTP/2 connection coming back from the idle poller
+    TASK_KINDS
+} task_kind_t;
+
 // Connection task queue. Listeners push accepted sockets and the idle poller
-// pushes keep-alive connections that became readable; workers pop them.
+// pushes parked connections that have something to do; workers pop them.
 typedef struct connection_task_t
 {
     int socket_fd;
     uint32_t client_ip; // IPv4 address in network byte order
     bool is_https;
-    bool resumed; // A keep-alive connection coming back from the idle poller
-    SSL* ssl;     // Established TLS session of a resumed connection, or NULL
-    int requests; // Requests already served on a resumed connection
+    task_kind_t kind;
+    // The remaining fields are only used by resumed connections
+    SSL* ssl;                   // Established TLS session, or NULL
+    int requests;               // HTTP/1.1 requests already served
+    void* state;                // Protocol state (WebSocket buffer, HTTP/2 session), or NULL
+    void (*state_free)(void*);  // Releases state when the connection is dropped unserved
+    bool timed_out;             // Resumed because its idle timeout expired, not because of I/O
     struct connection_task_t* next;
 } connection_task_t;
 
@@ -38,8 +52,8 @@ typedef struct
 void init_task_queue(task_queue_t* queue);
 // Returns false (and does not take ownership of the socket) when the queue is full.
 bool enqueue_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, bool is_https);
-// Same for a connection returning from the idle poller. ssl is NULL for plain HTTP.
-bool enqueue_resumed_task(task_queue_t* queue, int socket_fd, uint32_t client_ip, SSL* ssl, int requests);
+// Same for a connection returning from the idle poller; *resumed is copied.
+bool enqueue_resumed_task(task_queue_t* queue, const connection_task_t* resumed);
 // Number of tasks waiting for a worker.
 int task_queue_length(task_queue_t* queue);
 // Blocks until a task is available; returns NULL once the queue is shutting down.

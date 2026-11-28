@@ -438,8 +438,11 @@ bool handle_http1(conn_t* c, int requests_done)
     {
         // Nothing buffered and nothing on the wire: wait for the next request
         // in the idle poller instead of blocking this worker
-        if (in.len == 0 && !conn_readable(c, idle_linger_ms()) && idle_park(c, requests))
+        if (in.len == 0 && !conn_readable(c, idle_linger_ms()) &&
+            idle_park(c, TASK_HTTP1, false, requests, NULL, NULL))
+        {
             return true;
+        }
 
         ssize_t header_len = read_request_headers(c, &in);
         if (header_len == 0)
@@ -494,7 +497,7 @@ bool handle_http1(conn_t* c, int requests_done)
                 conn_write_all(c, response, strlen(response)) == 0)
             {
                 LOG_INFO(LOG_CAT_WEBSOCKET, "%s WebSocket upgrade %s", c->client_ip_str, req.target);
-                handle_websocket(c, (const uint8_t*)in.data, in.len);
+                return handle_websocket(c, (const uint8_t*)in.data, in.len);
             }
             else
             {

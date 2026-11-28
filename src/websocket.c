@@ -1,5 +1,6 @@
 #include "websocket.h"
 #include "logging.h"
+#include "idle.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -478,35 +479,52 @@ bool ws_is_valid_utf8(const uint8_t* data, const size_t len)
 // Echo server
 // ---------------------------------------------------------------------------
 
-void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
+// State of one WebSocket connection. It lives on the heap so that the
+// connection can wait in the idle poller between frames.
+typedef struct
+{
+    uint8_t* buf; // Bytes received but not yet parsed into complete frames
+    size_t cap;
+    size_t len;
+    int missed_pings;
+} ws_session_t;
+
+static void ws_session_free(void* state)
+{
+    ws_session_t* s = state;
+    if (s)
+    {
+        free(s->buf);
+        free(s);
+    }
+}
+
+// Echoes every complete frame, then waits for more data: in the idle poller
+// if possible (returns true; the poller owns the connection and s), otherwise
+// on this thread. Returns false once the connection is finished and s freed.
+static bool ws_serve(conn_t* c, ws_session_t* s, bool timed_out)
 {
     ws_connection_t ws = {.socket_fd = c->fd, .ssl = c->ssl, .is_ssl = c->ssl != NULL, .handshake_complete = true};
-
-    set_socket_timeouts(c->fd, WS_PING_INTERVAL_SEC, SEND_TIMEOUT_SEC);
-
-    size_t cap = WS_READ_BUFFER_SIZE;
-    uint8_t* buf = malloc(cap);
-    if (!buf)
-        return;
-
-    size_t len = initial_len < cap ? initial_len : cap;
-    if (len)
-        memcpy(buf, initial, len);
-
-    int missed_pings = 0;
     uint16_t close_code = 1000;
     bool peer_gone = false;
+
+    // Nothing arrived for a whole ping interval
+    if (timed_out && (++s->missed_pings > WS_MAX_MISSED_PINGS || ws_send_ping(&ws) != 0))
+    {
+        close_code = 1001;
+        goto finish;
+    }
 
     for (;;)
     {
         size_t off = 0;
         bool done = false;
 
-        while (off < len && !done)
+        while (off < s->len && !done)
         {
             ws_frame_header_t header;
             uint8_t* payload = NULL;
-            int consumed = ws_parse_frame(buf + off, len - off, &header, &payload);
+            int consumed = ws_parse_frame(s->buf + off, s->len - off, &header, &payload);
             if (consumed == 0)
                 break;
             if (consumed < 0)
@@ -574,26 +592,26 @@ void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
 
         if (off > 0)
         {
-            memmove(buf, buf + off, len - off);
-            len -= off;
+            memmove(s->buf, s->buf + off, s->len - off);
+            s->len -= off;
         }
 
-        if (len == cap)
+        if (s->len == s->cap)
         {
-            if (cap >= WS_MAX_FRAME_PAYLOAD + 14)
+            if (s->cap >= WS_MAX_FRAME_PAYLOAD + 14)
             {
                 close_code = 1009; // Message too big
                 break;
             }
-            size_t new_cap = cap * 2 > WS_MAX_FRAME_PAYLOAD + 14 ? WS_MAX_FRAME_PAYLOAD + 14 : cap * 2;
-            uint8_t* grown = realloc(buf, new_cap);
+            size_t new_cap = s->cap * 2 > WS_MAX_FRAME_PAYLOAD + 14 ? WS_MAX_FRAME_PAYLOAD + 14 : s->cap * 2;
+            uint8_t* grown = realloc(s->buf, new_cap);
             if (!grown)
             {
                 close_code = 1011;
                 break;
             }
-            buf = grown;
-            cap = new_cap;
+            s->buf = grown;
+            s->cap = new_cap;
         }
 
         if (!server_running)
@@ -602,7 +620,13 @@ void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
             break;
         }
 
-        ssize_t n = conn_read(c, buf + len, cap - len);
+        if (!conn_readable(c, idle_linger_ms()) &&
+            idle_park(c, TASK_WEBSOCKET, false, 0, s, ws_session_free))
+        {
+            return true;
+        }
+
+        ssize_t n = conn_read(c, s->buf + s->len, s->cap - s->len);
         if (n == 0)
         {
             peer_gone = true;
@@ -612,7 +636,7 @@ void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
-                if (++missed_pings > WS_MAX_MISSED_PINGS || ws_send_ping(&ws) != 0)
+                if (++s->missed_pings > WS_MAX_MISSED_PINGS || ws_send_ping(&ws) != 0)
                 {
                     close_code = 1001;
                     break;
@@ -622,12 +646,41 @@ void handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
             peer_gone = true;
             break;
         }
-        missed_pings = 0;
-        len += (size_t)n;
+        s->missed_pings = 0;
+        s->len += (size_t)n;
     }
 
+finish:
     if (!peer_gone)
         ws_send_close(&ws, close_code);
-    free(buf);
+    ws_session_free(s);
     LOG_DEBUG(LOG_CAT_WEBSOCKET, "WebSocket connection from %s closed (%u)", c->client_ip_str, close_code);
+    return false;
+}
+
+bool handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
+{
+    set_socket_timeouts(c->fd, WS_PING_INTERVAL_SEC, SEND_TIMEOUT_SEC);
+
+    ws_session_t* s = calloc(1, sizeof(*s));
+    if (!s)
+        return false;
+    s->cap = WS_READ_BUFFER_SIZE;
+    s->buf = malloc(s->cap);
+    if (!s->buf)
+    {
+        free(s);
+        return false;
+    }
+
+    s->len = initial_len < s->cap ? initial_len : s->cap;
+    if (s->len)
+        memcpy(s->buf, initial, s->len);
+
+    return ws_serve(c, s, false);
+}
+
+bool ws_resume(conn_t* c, void* state, bool timed_out)
+{
+    return ws_serve(c, state, timed_out);
 }

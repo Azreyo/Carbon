@@ -85,6 +85,52 @@ sleep 0.5
 check "served while 20 idle TLS connections are open" "200" "$($C --max-time 25 --http2 -o /dev/null -w '%{http_code}' $BASE/index.html)"
 kill $IDLE_PID 2>/dev/null || true
 
+# Idle HTTP/2 connections must not occupy workers: open more of them than the
+# server has workers, check that a new request is served at once, then use
+# every idle connection for a request.
+python3 - "$HTTPS_PORT" > h2_idle.out 2>&1 <<'EOF' &
+import socket, ssl, sys, time
+port = int(sys.argv[1])
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.set_alpn_protocols(["h2"])
+conns = []
+for _ in range(12):
+    s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5))
+    assert s.selected_alpn_protocol() == "h2"
+    s.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+    conns.append(s)
+time.sleep(3)
+ok = 0
+for s in conns:
+    # HEADERS, END_STREAM|END_HEADERS, stream 1: GET https://localhost/ (HPACK static table)
+    s.sendall(b"\x00\x00\x0e\x01\x05\x00\x00\x00\x01\x82\x84\x87\x41\x09localhost")
+    buf = b""
+    done = False
+    while not done:
+        chunk = s.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while len(buf) >= 9:
+            length = int.from_bytes(buf[:3], "big")
+            if len(buf) < 9 + length:
+                break
+            ftype, stream = buf[3], int.from_bytes(buf[5:9], "big") & 0x7FFFFFFF
+            payload, buf = buf[9:9 + length], buf[9 + length:]
+            if ftype == 1 and stream == 1:
+                ok += payload[:1] == b"\x88"  # :status 200
+                done = True
+                break
+print("ok" if ok == len(conns) else f"{ok}/{len(conns)}")
+EOF
+H2_IDLE_PID=$!
+sleep 1
+check "served at once while 12 idle HTTP/2 connections are open" "200" "$($C --max-time 2 --http1.1 -o /dev/null -w '%{http_code}' $BASE/index.html)"
+wait $H2_IDLE_PID || true
+check "idle HTTP/2 connections still serve requests" "ok" "$(tail -1 h2_idle.out)"
+
 # Secure WebSocket echo
 WSS_RESULT="$(python3 - "$HTTPS_PORT" <<'EOF'
 import socket, ssl, os, base64, sys

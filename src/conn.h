@@ -14,6 +14,7 @@
 #define SEND_TIMEOUT_SEC 30           // Time allowed for the peer to drain a send
 #define TLS_HANDSHAKE_TIMEOUT_SEC 10
 #define WS_PING_INTERVAL_SEC 30 // Idle WebSocket connections are pinged this often
+#define HTTP2_IDLE_TIMEOUT_SEC 30 // An HTTP/2 connection with no activity gets GOAWAY
 
 // One client connection, plain or TLS
 typedef struct

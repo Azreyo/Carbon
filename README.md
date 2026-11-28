@@ -89,7 +89,7 @@ quoted, and booleans accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`.
 | `enable_websocket` | `false`             | Accept WebSocket upgrade requests                                                   |
 | `server_name`      | `127.0.0.1`         | Host name used in log lines and in the HTTPS redirect                               |
 | `max_threads`      | `0`                 | Number of worker threads. `0` means two per CPU core, up to 64                      |
-| `max_connections`  | `1024`              | Idle keep-alive connections kept open; also used when sizing the per-IP rate limit  |
+| `max_connections`  | `1024`              | Idle connections kept open; also used when sizing the per-IP rate limit             |
 | `www_path`         | `www`               | Web root                                                                            |
 | `log_file`         | `log/server.log`    | Log file                                                                            |
 | `log_mode`         | `classic`           | `off`, `classic`, `debug` or `advanced`                                             |
@@ -200,8 +200,8 @@ python3 tests/smoke_test.py localhost 8080
 
 - Only `GET` and `HEAD` are served. Other methods get `405 Method Not Allowed` and the connection
   is closed.
-- Each WebSocket or HTTP/2 connection occupies a worker thread until it closes, so those clients
-  count against `max_threads`. Idle HTTP/1.1 keep-alive connections do not.
+- Idle connections do not occupy worker threads, but a TLS handshake in progress does, and so does
+  an HTTP/1.1 client that sends its request or reads the response slowly.
 - No range requests or directory listings. Conditional requests are limited to `If-None-Match` on
   HTTP/1.1; `If-Modified-Since` is ignored.
 - Static files only: no CGI, proxying or virtual hosts.
@@ -217,7 +217,7 @@ src/
   http2.c           HTTP/2 sessions on top of nghttp2
   websocket.c       WebSocket handshake, frame encoding and the echo handler
   performance.c     task queue and file cache
-  idle.c            epoll poller for idle keep-alive connections
+  idle.c            epoll poller for connections with nothing to do
   http_common.c     helpers shared by the HTTP/1.1 and HTTP/2 code paths
   rate_limit.c      per-IP rate limiting
   config_parser.c   server.conf parser

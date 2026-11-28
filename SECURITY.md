@@ -147,8 +147,10 @@ read-only root filesystem.
 ## Known limitations
 
 - Carbon has not had an external security audit.
-- Each WebSocket or HTTP/2 connection occupies a worker thread until it closes, and so does a
-  client that sends its request slowly. Rate limiting counts requests, not connections, so a client
-  that holds many such connections open can occupy every worker. Idle HTTP/1.1 keep-alive
-  connections wait in a poller instead and are limited by `max_connections`. Running behind a reverse proxy that limits connections per client mitigates this.
+- A worker thread is held by a TLS handshake in progress and by an HTTP/1.1 client that sends its
+  request or reads the response slowly. Rate limiting counts requests, not connections, so a client
+  that opens many such connections can occupy every worker. Idle HTTP/1.1, WebSocket and HTTP/2
+  connections wait in a poller instead and are limited by `max_connections`, which is a global
+  limit, not a per-client one. Running behind a reverse proxy that limits connections per client
+  mitigates both.
 - Only IPv4 is supported.

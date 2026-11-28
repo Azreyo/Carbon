@@ -1,5 +1,6 @@
 #include "http2.h"
 #include "http_common.h"
+#include "idle.h"
 #include "logging.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,6 @@
 #include <sys/stat.h>
 #include <errno.h>
 
-#define HTTP2_IDLE_TIMEOUT_SEC 30
 #define HTTP2_POLL_INTERVAL_MS 500
 
 #define NV(name, value, value_len) \
@@ -293,24 +293,37 @@ static int on_frame_recv_callback(nghttp2_session* session,
     return 0;
 }
 
+// Unlinks a stream from its session and releases its file descriptor.
+static void stream_free(http2_session_t* h2_session, http2_stream_data_t* stream_data)
+{
+    if (stream_data->prev)
+        stream_data->prev->next = stream_data->next;
+    else
+        h2_session->streams = stream_data->next;
+    if (stream_data->next)
+        stream_data->next->prev = stream_data->prev;
+
+    if (stream_data->fd != -1)
+    {
+        close(stream_data->fd);
+    }
+    free(stream_data);
+}
+
 // Stream close callback
 static int on_stream_close_callback(nghttp2_session* session, int32_t stream_id,
                                     uint32_t error_code, void* user_data)
 {
     (void)error_code;
-    (void)user_data;
+    http2_session_t* h2_session = (http2_session_t*)user_data;
 
     http2_stream_data_t* stream_data =
         (http2_stream_data_t*)nghttp2_session_get_stream_user_data(session, stream_id);
 
     if (stream_data)
     {
-        if (stream_data->fd != -1)
-        {
-            close(stream_data->fd);
-        }
-        free(stream_data);
         nghttp2_session_set_stream_user_data(session, stream_id, NULL);
+        stream_free(h2_session, stream_data);
     }
 
     return 0;
@@ -365,7 +378,7 @@ static int on_begin_headers_callback(nghttp2_session* session,
                                      const nghttp2_frame* frame,
                                      void* user_data)
 {
-    (void)user_data;
+    http2_session_t* h2_session = (http2_session_t*)user_data;
 
     if (frame->hd.type != NGHTTP2_HEADERS ||
         frame->headers.cat != NGHTTP2_HCAT_REQUEST)
@@ -388,22 +401,33 @@ static int on_begin_headers_callback(nghttp2_session* session,
         return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
 
+    // Tracked per session so that streams still open when the connection
+    // ends are released too
+    stream_data->next = h2_session->streams;
+    if (h2_session->streams)
+        h2_session->streams->prev = stream_data;
+    h2_session->streams = stream_data;
+
     return 0;
 }
 
-// Initialize HTTP/2 session
-int http2_session_init(http2_session_t* h2_session, int client_socket, SSL* ssl, uint32_t client_ip)
+// Creates the HTTP/2 session for a connection and queues the server SETTINGS.
+http2_session_t* http2_session_new(int client_socket, SSL* ssl, uint32_t client_ip)
 {
-    h2_session->session = NULL;
+    http2_session_t* h2_session = calloc(1, sizeof(*h2_session));
+    if (!h2_session)
+    {
+        return NULL;
+    }
     h2_session->client_socket = client_socket;
     h2_session->ssl = ssl;
     h2_session->client_ip = client_ip;
-    h2_session->handshake_complete = false;
 
     nghttp2_session_callbacks* callbacks;
     if (nghttp2_session_callbacks_new(&callbacks) != 0)
     {
-        return -1;
+        free(h2_session);
+        return NULL;
     }
 
     nghttp2_session_callbacks_set_send_callback(callbacks, send_callback);
@@ -419,7 +443,8 @@ int http2_session_init(http2_session_t* h2_session, int client_socket, SSL* ssl,
     if (rv != 0)
     {
         LOG_ERROR(LOG_CAT_HTTP, "HTTP/2: Failed to create session");
-        return -1;
+        free(h2_session);
+        return NULL;
     }
 
     nghttp2_settings_entry settings[] = {
@@ -433,42 +458,67 @@ int http2_session_init(http2_session_t* h2_session, int client_socket, SSL* ssl,
     if (rv != 0)
     {
         LOG_ERROR(LOG_CAT_HTTP, "HTTP/2: Failed to submit settings");
-        nghttp2_session_del(h2_session->session);
-        h2_session->session = NULL;
-        return -1;
+        http2_session_free(h2_session);
+        return NULL;
     }
 
-    h2_session->handshake_complete = true;
     LOG_DEBUG(LOG_CAT_HTTP, "HTTP/2: Session initialized");
-
-    return 0;
+    return h2_session;
 }
 
-// Cleanup HTTP/2 session
-void http2_session_cleanup(http2_session_t* h2_session)
+// Releases the session and every stream still open on it. Does not close the
+// socket or the TLS session.
+void http2_session_free(void* state)
 {
+    http2_session_t* h2_session = state;
+    if (!h2_session)
+    {
+        return;
+    }
     if (h2_session->session)
     {
         nghttp2_session_del(h2_session->session);
-        h2_session->session = NULL;
     }
+    while (h2_session->streams)
+    {
+        stream_free(h2_session, h2_session->streams);
+    }
+    free(h2_session);
 }
 
-// Handle HTTP/2 connection
-void http2_handle_connection(http2_session_t* h2_session, volatile sig_atomic_t* running)
+// Tells the peer no new streams will be accepted. Best effort: the socket is
+// non-blocking and the connection is closed right after.
+static void send_goaway(nghttp2_session* session)
+{
+    int32_t last_stream = nghttp2_session_get_last_proc_stream_id(session);
+    if (nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, last_stream, NGHTTP2_NO_ERROR, NULL, 0) == 0)
+        nghttp2_session_send(session);
+}
+
+// Runs the session until it has nothing to do. Whenever the socket is not
+// ready the connection is handed to the idle poller (returns true), which
+// brings it back when the peer sends something, when the peer can take more
+// data, or when the idle timeout expires (timed_out). Returns false once the
+// session is over and freed; the caller closes the connection.
+bool http2_serve(conn_t* c, http2_session_t* h2_session, bool timed_out)
 {
     nghttp2_session* session = h2_session->session;
     struct pollfd pfd = {.fd = h2_session->client_socket, .events = 0, .revents = 0};
-    time_t last_activity = time(NULL);
-    bool goaway_sent = false;
+    time_t blocked_since = 0; // Only used when the connection cannot be parked
 
-    while (*running)
+    if (timed_out)
+    {
+        send_goaway(session);
+        goto finish;
+    }
+
+    while (server_running)
     {
         int rv = nghttp2_session_send(session);
         if (rv != 0)
         {
             LOG_DEBUG(LOG_CAT_HTTP, "HTTP/2: send failed: %s", nghttp2_strerror(rv));
-            return;
+            break;
         }
 
         rv = nghttp2_session_recv(session);
@@ -476,40 +526,58 @@ void http2_handle_connection(http2_session_t* h2_session, volatile sig_atomic_t*
         {
             if (rv != NGHTTP2_ERR_EOF)
                 LOG_DEBUG(LOG_CAT_HTTP, "HTTP/2: recv failed: %s", nghttp2_strerror(rv));
-            return;
+            break;
         }
 
         bool want_read = nghttp2_session_want_read(session);
         bool want_write = nghttp2_session_want_write(session);
         if (!want_read && !want_write)
         {
-            return; // Session finished normally
+            break; // Session finished normally
         }
 
-        if (time(NULL) - last_activity >= HTTP2_IDLE_TIMEOUT_SEC)
-        {
-            if (goaway_sent)
-                return;
-            nghttp2_submit_goaway(session, NGHTTP2_FLAG_NONE, nghttp2_session_get_last_proc_stream_id(session),
-                                  NGHTTP2_NO_ERROR, NULL, 0);
-            goaway_sent = true;
-            continue;
-        }
-
+        // Give the socket a moment while no other connection needs a worker
         pfd.events = (short)((want_read ? POLLIN : 0) | (want_write ? POLLOUT : 0));
         pfd.revents = 0;
-        int ready = poll(&pfd, 1, HTTP2_POLL_INTERVAL_MS);
+        int ready = poll(&pfd, 1, blocked_since ? HTTP2_POLL_INTERVAL_MS : idle_linger_ms());
         if (ready < 0)
         {
             if (errno == EINTR)
                 continue;
-            return;
+            break;
         }
         if (ready > 0)
         {
             if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
-                return;
-            last_activity = time(NULL);
+                break;
+            blocked_since = 0;
+            continue;
+        }
+
+        if (idle_park(c, TASK_HTTP2, want_write, 0, h2_session, http2_session_free))
+        {
+            return true;
+        }
+
+        // The poller is full: wait here, as long as the idle timeout allows
+        time_t now = time(NULL);
+        if (!blocked_since)
+        {
+            blocked_since = now;
+        }
+        else if (now - blocked_since >= HTTP2_IDLE_TIMEOUT_SEC)
+        {
+            send_goaway(session);
+            break;
         }
     }
+
+finish:
+    http2_session_free(h2_session);
+    return false;
+}
+
+bool http2_resume(conn_t* c, void* state, bool timed_out)
+{
+    return http2_serve(c, state, timed_out);
 }
