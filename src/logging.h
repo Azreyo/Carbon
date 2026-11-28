@@ -98,9 +98,6 @@ const char* log_level_to_string(LogLevel level);
 LogLevel log_level_from_string(const char* str);
 const char* log_mode_to_string(LogLevel level);
 
-// Secure logging (sanitizes sensitive data)
-void log_secure(LogLevel level, LogCategory category, const char* fmt, ...);
-
 // Performance logging with timing
 void log_perf_start(const char* operation);
 void log_perf_end(const char* operation);

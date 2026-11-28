@@ -158,9 +158,18 @@ test: all
 test-tls: all
 	@tests/tls_test.sh
 
+# Load test: mixed clients for 20 s, then file descriptor and memory checks
+stress: all
+	@tests/run_tests.sh stress
+
 # Sanitizer build: catches memory errors and UB while running the tests
 asan: CFLAGS = -Wall -Wextra -Werror -g -O1 -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer
 asan: LDFLAGS = -pthread
 asan: clean all
 
-.PHONY: all clean install-deps debug release pgo pgo-generate pgo-use pgo-clean test test-tls asan
+# ThreadSanitizer build: reports data races while running the tests
+tsan: CFLAGS = -Wall -Wextra -Werror -g -O1 -D_GNU_SOURCE -fsanitize=thread -fno-omit-frame-pointer
+tsan: LDFLAGS = -pthread
+tsan: clean all
+
+.PHONY: all clean install-deps debug release pgo pgo-generate pgo-use pgo-clean test test-tls stress asan tsan

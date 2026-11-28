@@ -1,7 +1,15 @@
 #!/bin/sh
 # Starts ./server on a scratch port with the repo's www/ directory, runs the
-# smoke tests against it, then shuts the server down. Usage: tests/run_tests.sh
+# smoke tests (or, with "stress", the load test) against it, then shuts the
+# server down. Usage: tests/run_tests.sh [smoke|stress]
+#
+# CARBON_TEST_WRAPPER runs the server under another program, for example
+#   CARBON_TEST_WRAPPER="valgrind --leak-check=full" tests/run_tests.sh
+# CARBON_STRESS_ARGS is passed on to tests/stress_test.py.
 set -eu
+
+MODE="${1:-smoke}"
+WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PORT="${CARBON_TEST_PORT:-18080}"
@@ -12,6 +20,9 @@ mkdir -p "$RUN_DIR/log" "$RUN_DIR/www/subdir"
 cp "$ROOT"/www/* "$RUN_DIR/www/"
 # A file larger than any socket buffer, for the early-close test
 head -c 8388608 /dev/urandom > "$RUN_DIR/www/large.bin"
+# A directory index and a file name with a character that needs no escaping
+echo "subdir index" > "$RUN_DIR/www/subdir/index.html"
+echo "plus" > "$RUN_DIR/www/a+b.txt"
 # Symlink pointing outside the web root must not be served
 ln -s "$ROOT/server.conf" "$RUN_DIR/www/escape.conf"
 
@@ -30,17 +41,32 @@ www_path = www
 EOF
 
 cd "$RUN_DIR"
-"$ROOT/server" server.conf > server.out 2>&1 &
+# shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
+$WRAPPER "$ROOT/server" server.conf > server.out 2>&1 &
 SERVER_PID=$!
 
-# Wait for the listener
-for _ in $(seq 1 50); do
+# Wait for the listener (a server under valgrind takes several seconds)
+for _ in $(seq 1 300); do
     if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $PORT), timeout=1).close()" 2>/dev/null; then break; fi
     sleep 0.1
 done
 
 status=0
-python3 "$ROOT/tests/smoke_test.py" 127.0.0.1 "$PORT" || status=$?
+if [ "$MODE" = stress ]; then
+    # Memory use is only meaningful for a plain build: sanitizers and valgrind
+    # keep freed memory in quarantine.
+    if [ -n "$WRAPPER" ] || grep -q "__asan_init\|__tsan_init" "$ROOT/server"; then
+        RSS_ARGS="--max-rss-growth-mb 0"
+    else
+        RSS_ARGS=""
+    fi
+    # shellcheck disable=SC2086
+    python3 "$ROOT/tests/stress_test.py" 127.0.0.1 "$PORT" --pid "$SERVER_PID" \
+        $RSS_ARGS ${CARBON_STRESS_ARGS:-} || status=$?
+else
+    python3 "$ROOT/tests/smoke_test.py" 127.0.0.1 "$PORT" || status=$?
+    python3 "$ROOT/tests/slow_client_test.py" 127.0.0.1 "$PORT" || status=$?
+fi
 
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "[FAIL] server process died during the tests"
@@ -50,21 +76,29 @@ fi
 
 # Graceful shutdown must finish promptly
 kill -TERM "$SERVER_PID"
-for _ in $(seq 1 100); do
+for _ in $(seq 1 "$([ -n "$WRAPPER" ] && echo 600 || echo 100)"); do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
     sleep 0.1
 done
 if kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "[FAIL] server did not exit within 10s of SIGTERM"
+    echo "[FAIL] server did not exit in time after SIGTERM"
     kill -KILL "$SERVER_PID"
     status=1
 else
     echo "[PASS] server exits cleanly on SIGTERM"
 fi
 
-if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error' server.out; then
+if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|WARNING: ThreadSanitizer\|runtime error' server.out; then
     echo "[FAIL] sanitizer reported errors:"
-    grep -A8 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|runtime error' server.out | head -60
+    grep -A8 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|WARNING: ThreadSanitizer\|runtime error' server.out | head -60
+    status=1
+fi
+
+# valgrind: any error, including a definite leak, counts
+grep 'ERROR SUMMARY' server.out || true
+if grep -q 'ERROR SUMMARY: [1-9]' server.out; then
+    echo "[FAIL] valgrind reported errors:"
+    grep -v '^\[' server.out | head -80
     status=1
 fi
 

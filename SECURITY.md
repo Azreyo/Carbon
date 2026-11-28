@@ -31,8 +31,8 @@ Out of scope:
 
 - vulnerabilities in OpenSSL, nghttp2, libmagic or zlib themselves; please report those upstream
 - problems that require an attacker to control `server.conf` or write to the web root
-- exhausting worker threads by holding many connections open, which is a known limitation (see
-  [Known limitations](#known-limitations))
+- exhausting the connection limit (`max_connections`) from many client addresses, which is a
+  known limitation (see [Known limitations](#known-limitations))
 
 ## Security measures
 
@@ -59,17 +59,28 @@ Out of scope:
 - Timeouts: 10 seconds to complete the TLS handshake, 10 seconds to send a full header block,
   5 seconds of idle time between keep-alive requests, and 30 seconds for the client to accept
   data. A keep-alive connection is closed after 100 requests.
+- A client that is slow to finish the TLS handshake, to send its request or to read the response
+  does not occupy a worker thread. The connection waits in a poller until the socket is ready or
+  the timeout above closes it.
+- The HTTPS redirect sends the client to the host named in its `Host` header only if that header
+  is a plain host name or IP literal; otherwise `server_name` is used.
 
 ### Rate limiting
 
 Requests are counted per IPv4 address in a 60-second window. The limit is computed once at startup
 from a base of 100 requests per minute, scaled by CPU count, memory and `max_connections`; the
 chosen value is written to the log. Clients over the limit receive `429 Too Many Requests` with
-`Retry-After: 60`, on both HTTP/1.1 and HTTP/2.
+`Retry-After: 60`, on both HTTP/1.1 and HTTP/2. WebSocket upgrade requests count as well. The
+counters live in a table of fixed size, so a flood of requests from many addresses cannot make the
+server use more memory or more time per request.
 
 ### WebSocket
 
 - The upgrade handshake is validated, including `Sec-WebSocket-Key`.
+- If the request carries an `Origin` header, its host and port must match the `Host` header;
+  otherwise the upgrade is refused with `403`. Pages on other sites therefore cannot open a
+  WebSocket to the server from a visitor's browser.
+- With `use_https` set, upgrades on the plain HTTP port are redirected like other requests.
 - Client frames must be masked, as RFC 6455 requires.
 - Frame payloads are limited to 1 MiB.
 - Text messages that arrive in a single frame are checked for valid UTF-8; invalid ones close the
@@ -105,13 +116,17 @@ set at compile time in `src/http1.c` (`SECURITY_HEADERS`).
 The default `make` target builds with:
 
 ```makefile
--fstack-protector-strong -fPIE -D_FORTIFY_SOURCE=2 -fno-strict-overflow
+-fstack-protector-strong -fstack-clash-protection -fPIE -D_FORTIFY_SOURCE=3
+-ftrivial-auto-var-init=zero -fcf-protection=full -fno-strict-overflow
 -Wformat -Wformat-security -Werror=format-security
--Wl,-z,relro,-z,now -pie
+-Wl,-z,relro,-z,now,-z,noexecstack -pie
 ```
 
-`make asan` builds with AddressSanitizer and UndefinedBehaviorSanitizer. The test scripts fail on
-any sanitizer report.
+Flags the compiler does not support are skipped.
+
+`make asan` builds with AddressSanitizer and UndefinedBehaviorSanitizer, `make tsan` with
+ThreadSanitizer. The test scripts fail on any sanitizer report, and CI runs the test suites and a
+load test under both, and under valgrind.
 
 ### Docker
 
@@ -147,10 +162,11 @@ read-only root filesystem.
 ## Known limitations
 
 - Carbon has not had an external security audit.
-- A worker thread is held by a TLS handshake in progress and by an HTTP/1.1 client that sends its
-  request or reads the response slowly. Rate limiting counts requests, not connections, so a client
-  that opens many such connections can occupy every worker. Idle HTTP/1.1, WebSocket and HTTP/2
-  connections wait in a poller instead and are limited by `max_connections`, which is a global
-  limit, not a per-client one. Running behind a reverse proxy that limits connections per client
-  mitigates both.
+- At most `max_connections` connections wait in the poller at a time. This is a global limit, not
+  a per-client one, and rate limiting counts requests, not connections. A client that opens that
+  many connections and keeps them idle or slow makes further waiting connections fall back to
+  occupying a worker thread each. Running behind a reverse proxy that limits connections per
+  client mitigates this.
+- A WebSocket connection occupies a worker while one frame is being read or written, so a client
+  that sends a frame very slowly holds a worker for up to 30 seconds.
 - Only IPv4 is supported.

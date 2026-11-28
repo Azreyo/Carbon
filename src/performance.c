@@ -3,6 +3,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 
 #define MAX_MMAP_CACHE_SIZE 100
 #define MAX_MMAP_FILE_SIZE (10 * 1024 * 1024) // 10MB
@@ -212,13 +213,32 @@ mmap_cache_entry_t* cache_acquire(const char* path, int fd, const struct stat* s
         evict_entry(entry);
     }
 
-    void* mapped = mmap(NULL, (size_t)st->st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    // The file is copied into anonymous memory rather than mapped: a mapping
+    // of the file itself raises SIGBUS in whoever reads it after the file has
+    // been truncated on disk.
+    void* mapped = mmap(NULL, (size_t)st->st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped == MAP_FAILED)
     {
         pthread_mutex_unlock(&mmap_cache_mutex);
         return NULL;
     }
-    madvise(mapped, (size_t)st->st_size, MADV_WILLNEED);
+    size_t copied = 0;
+    while (copied < (size_t)st->st_size)
+    {
+        ssize_t n = pread(fd, (char*)mapped + copied, (size_t)st->st_size - copied, (off_t)copied);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break; // Read error, or the file shrank since fstat()
+        copied += (size_t)n;
+    }
+    if (copied < (size_t)st->st_size)
+    {
+        munmap(mapped, (size_t)st->st_size);
+        pthread_mutex_unlock(&mmap_cache_mutex);
+        return NULL;
+    }
+    mprotect(mapped, (size_t)st->st_size, PROT_READ);
 
     entry->path = strdup(path);
     if (!entry->path)

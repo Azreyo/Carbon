@@ -42,6 +42,9 @@ http2_session_t* http2_session_new(int client_socket, SSL* ssl, uint32_t client_
 // Releases a session (state is an http2_session_t*). Does not close the socket.
 void http2_session_free(void* state);
 
+// Sends GOAWAY on a parked session when the server shuts down. Never blocks.
+void http2_goodbye(void* state);
+
 // Serves the session until it has nothing to do. Returns true when the
 // connection was handed to the idle poller (idle.h), which now owns the
 // socket, the TLS session and h2_session. Returns false when the session is

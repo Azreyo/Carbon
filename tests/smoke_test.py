@@ -84,6 +84,7 @@ head, body = get("/")
 check("GET / returns 200", status_of(head) == 200, head[:80])
 check("GET / body is index.html", b"<html" in body.lower(), body[:60])
 check("GET / has security headers", b"X-Content-Type-Options" in head)
+check("GET / has a Date header", b"\r\ndate: " in head.lower() and b" GMT" in head, head[:120])
 
 head, body = get("/nonexistent-file.html")
 check("GET missing file returns 404", status_of(head) == 404, head[:80])
@@ -129,6 +130,8 @@ if etag:
 # --- gzip ------------------------------------------------------------------
 head, body = get("/index.html")
 check("no gzip without Accept-Encoding", b"content-encoding: gzip" not in head.lower())
+head, body = get("/index.html", "Accept-Encoding: gzip;q=0, identity\r\n")
+check("no gzip for Accept-Encoding: gzip;q=0", b"content-encoding: gzip" not in head.lower())
 head, body = get("/index.html", "Accept-Encoding: gzip\r\n")
 head, body = get("/index.html", "Accept-Encoding: gzip\r\n")  # second hit -> cached path
 if b"content-encoding: gzip" in head.lower():
@@ -247,6 +250,7 @@ for s in parked:
 check("idle keep-alive connections can be reused", reuse_ok)
 
 # --- websocket echo -----------------------------------------------------------
+ws_ok = False
 try:
     s = connect()
     key = base64.b64encode(os.urandom(16)).decode()
@@ -279,6 +283,30 @@ try:
     check("websocket upgrade + text echo", ws_ok, head[:80])
 except (socket.timeout, ConnectionError) as e:
     check("websocket upgrade + text echo", False, str(e))
+
+
+# A browser page from another site must not be able to open a WebSocket here
+def ws_upgrade_status(origin):
+    s = connect()
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(
+        f"GET / HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Origin: {origin}\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode()
+    )
+    head, _ = recv_response(s)
+    s.close()
+    return status_of(head)
+
+
+if ws_ok:
+    try:
+        check("WebSocket upgrade from the site's own origin is accepted",
+              ws_upgrade_status(f"http://{HOST}") == 101)
+        check("WebSocket upgrade from a foreign origin is refused",
+              ws_upgrade_status("http://evil.example") == 403)
+        check("WebSocket upgrade from an opaque origin is refused", ws_upgrade_status("null") == 403)
+    except (socket.timeout, ConnectionError) as e:
+        check("WebSocket origin checks", False, str(e))
 
 # WebSocket connections that are waiting for a frame must not occupy workers:
 # with more of them open than the test server has workers, a new request is
@@ -344,6 +372,16 @@ if status_of(head) != 404:
 head, body = get("/subdir")
 if status_of(head) != 404:
     check("directory request returns 403", status_of(head) == 403, head[:80])
+    head, body = get("/subdir/")
+    check("directory with trailing slash serves its index.html",
+          status_of(head) == 200 and body == b"subdir index\n", head[:80])
+head, body = get("/a+b.txt")
+if status_of(head) != 404:
+    check("file name with a plus sign is served", status_of(head) == 200 and body == b"plus\n", head[:80])
+    head, body = get("/a%2Bb.txt")
+    check("the same name percent-encoded is served", status_of(head) == 200 and body == b"plus\n", head[:80])
+head, body = get("/ab.txt")
+check("characters are not dropped from the path", status_of(head) == 404, head[:80])
 
 s = connect()
 s.settimeout(30)

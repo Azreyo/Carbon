@@ -21,12 +21,18 @@ int idle_init(task_queue_t* queue);
 // worker, 0 otherwise.
 int idle_linger_ms(void);
 
-// Hands a connection to the poller until it is readable (or also writable,
-// if want_write is set). kind selects the worker entry point and the idle
-// timeout:
-//   TASK_HTTP1      closed after KEEP_ALIVE_TIMEOUT_SEC
-//   TASK_WEBSOCKET  resumed with timed_out set after WS_PING_INTERVAL_SEC
-//   TASK_HTTP2      resumed with timed_out set after HTTP2_IDLE_TIMEOUT_SEC
+// What a parked connection waits for
+#define IDLE_READ 1
+#define IDLE_WRITE 2
+
+// Hands a connection to the poller until it can be read or written, as
+// selected by events (IDLE_READ, IDLE_WRITE or both). kind selects the worker
+// entry point and what happens when nothing arrives in time:
+//   TASK_HTTP1          closed after KEEP_ALIVE_TIMEOUT_SEC
+//   TASK_HTTP1_SEND     closed after SEND_TIMEOUT_SEC
+//   TASK_TLS_HANDSHAKE  closed after TLS_HANDSHAKE_TIMEOUT_SEC
+//   TASK_WEBSOCKET      resumed with timed_out set after WS_PING_INTERVAL_SEC
+//   TASK_HTTP2          resumed with timed_out set after HTTP2_IDLE_TIMEOUT_SEC
 // requests is the number of HTTP/1.1 requests already served. state is the
 // protocol state handed back on resume; state_free releases it if the
 // connection is dropped while parked.
@@ -34,7 +40,7 @@ int idle_linger_ms(void);
 // Returns true if ownership was taken; the caller must then not touch the
 // socket, the TLS session or state again. Returns false if the connection
 // cannot be parked (limit reached or shutting down).
-bool idle_park(const conn_t* c, task_kind_t kind, bool want_write, int requests, void* state,
+bool idle_park(const conn_t* c, task_kind_t kind, int events, int requests, void* state,
                void (*state_free)(void*));
 
 // Stops the poller and closes every parked connection. Call after the worker

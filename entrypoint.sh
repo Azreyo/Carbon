@@ -37,7 +37,13 @@ generate_config() {
         return 0
     fi
 
-    echo "Generating server.conf from environment variables..."
+    # With a read-only root filesystem (as in docker-compose.yml) /app cannot
+    # be written; the generated config then goes to /tmp, which is a tmpfs.
+    if ! ( : >> "$CONFIG_FILE" ) 2>/dev/null; then
+        CONFIG_FILE="/tmp/server.conf"
+    fi
+
+    echo "Generating $CONFIG_FILE from environment variables..."
     cat > "$CONFIG_FILE" << EOF
 # Carbon Web Server Configuration (Auto-generated)
 # Generated at: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
@@ -142,7 +148,7 @@ main() {
     echo "Starting Carbon server..."
 
     # Execute the server (replaces shell process)
-    exec /app/server
+    exec /app/server "$CONFIG_FILE"
 }
 
 main "$@"

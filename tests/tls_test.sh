@@ -2,7 +2,10 @@
 # HTTPS / HTTP/2 / WSS smoke tests. Generates a throwaway self-signed
 # certificate, starts ./server with TLS on scratch ports and exercises it with
 # curl and python. Usage: tests/tls_test.sh
+# CARBON_TEST_WRAPPER runs the server under another program, such as valgrind.
 set -eu
+
+WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HTTP_PORT="${CARBON_TEST_PORT:-18080}"
@@ -34,9 +37,10 @@ ssl_key_path = ssl/key.pem
 EOF
 
 cd "$RUN_DIR"
-"$ROOT/server" server.conf > server.out 2>&1 &
+# shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
+$WRAPPER "$ROOT/server" server.conf > server.out 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 50); do
+for _ in $(seq 1 300); do
     if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $HTTPS_PORT), timeout=1).close()" 2>/dev/null; then break; fi
     sleep 0.1
 done
@@ -70,8 +74,18 @@ check "HTTP/1.1 TLS keep-alive reuse" "1 0" "$($C --http1.1 -o /dev/null -o /dev
 check "HTTP/1.1 TLS gzip" "gzip" "$($C --http1.1 -H 'Accept-Encoding: gzip' -o /dev/null -w '%{content_type}\n' -D - $BASE/index.html | grep -i '^content-encoding' | tr -d '\r' | awk '{print $2}')"
 check "HTTP/1.1 TLS 3MB body" "$(md5sum < www/large.bin)" "$($C --http1.1 $BASE/large.bin | md5sum)"
 
-check "plain HTTP redirects to HTTPS" "301 https://127.0.0.1:$HTTPS_PORT/index.html" \
+check "plain HTTP redirects to HTTPS and keeps the query string" \
+    "301 https://127.0.0.1:$HTTPS_PORT/index.html?x=1" \
     "$(curl -s --max-time 10 -o /dev/null -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$HTTP_PORT/index.html?x=1")"
+check "redirect goes to the host the client asked for" "301 https://example.test:$HTTPS_PORT/a" \
+    "$(curl -s --max-time 10 -o /dev/null -H 'Host: example.test:1234' -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$HTTP_PORT/a")"
+check "redirect ignores a malformed Host header" "301 https://127.0.0.1:$HTTPS_PORT/a" \
+    "$(curl -s --max-time 10 -o /dev/null -H 'Host: evil.test/x?' -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$HTTP_PORT/a")"
+check "WebSocket upgrade over plain HTTP is redirected too" "301" \
+    "$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+        -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://127.0.0.1:$HTTP_PORT/")"
+check "HTTP/2 response has a Date header" "1" \
+    "$($C --http2 -o /dev/null -D - $BASE/index.html | grep -ci '^date: .* GMT')"
 
 # Idle TCP connections to the TLS port (no ClientHello) must not block the pool
 python3 - "$HTTPS_PORT" <<'EOF' &
@@ -131,6 +145,9 @@ check "served at once while 12 idle HTTP/2 connections are open" "200" "$($C --m
 wait $H2_IDLE_PID || true
 check "idle HTTP/2 connections still serve requests" "ok" "$(tail -1 h2_idle.out)"
 
+# Slow clients over TLS must not occupy workers either
+python3 "$ROOT/tests/slow_client_test.py" 127.0.0.1 "$HTTPS_PORT" --tls || status=1
+
 # Secure WebSocket echo
 WSS_RESULT="$(python3 - "$HTTPS_PORT" <<'EOF'
 import socket, ssl, os, base64, sys
@@ -169,12 +186,12 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
 fi
 
 kill -TERM "$SERVER_PID"
-for _ in $(seq 1 100); do
+for _ in $(seq 1 "$([ -n "$WRAPPER" ] && echo 600 || echo 100)"); do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
     sleep 0.1
 done
 if kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "[FAIL] server did not exit within 10s of SIGTERM"
+    echo "[FAIL] server did not exit in time after SIGTERM"
     kill -KILL "$SERVER_PID"
     status=1
 else
@@ -182,9 +199,17 @@ else
 fi
 SERVER_PID=""
 
-if grep -q 'ERROR: AddressSanitizer\|runtime error' server.out; then
+if grep -q 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|WARNING: ThreadSanitizer\|runtime error' server.out; then
     echo "[FAIL] sanitizer reported errors:"
-    grep -A5 'ERROR: AddressSanitizer\|runtime error' server.out | head -40
+    grep -A5 'ERROR: AddressSanitizer\|ERROR: LeakSanitizer\|WARNING: ThreadSanitizer\|runtime error' server.out | head -40
+    status=1
+fi
+
+# valgrind: any error, including a definite leak, counts
+grep 'ERROR SUMMARY' server.out || true
+if grep -q 'ERROR SUMMARY: [1-9]' server.out; then
+    echo "[FAIL] valgrind reported errors:"
+    grep -v '^\[' server.out | head -80
     status=1
 fi
 

@@ -67,9 +67,11 @@ Listeners are IPv4 only.
 - **Worker threads** take connections off the queue and do whatever work is ready on them: the
   TLS handshake, HTTP/1.1 requests, WebSocket frames, HTTP/2 frames.
 - The **idle poller thread** (`src/idle.c`) holds connections that have nothing to do in an
-  `epoll` set: HTTP/1.1 connections between requests, WebSocket connections between frames, and
-  HTTP/2 connections that are waiting for the client to send something or to read what it was
-  sent. When the socket is ready the connection goes back onto the queue.
+  `epoll` set: TLS handshakes waiting for the client's next message, HTTP/1.1 connections between
+  requests, in the middle of a request that has not fully arrived, or with a response the client
+  has not read yet, WebSocket connections between frames, and HTTP/2 connections that are waiting
+  for the client to send something or to read what it was sent. When the socket is ready the
+  connection goes back onto the queue.
 - The **main thread** sleeps until `SIGINT` or `SIGTERM`, then shuts the server down.
 
 A connection holds a worker only while there is work to do on it. When there is none, the worker
@@ -78,16 +80,20 @@ takes the next one. The number of workers therefore limits how many requests are
 same moment, not how many connections are open. What the poller does when a parked connection
 stays idle depends on the protocol:
 
-| Protocol  | Idle time | Action                                                        |
-| --------- | --------- | ------------------------------------------------------------- |
-| HTTP/1.1  | 5 s       | The poller closes the connection                              |
-| WebSocket | 30 s      | A worker sends a ping, or closes after two unanswered pings   |
-| HTTP/2    | 30 s      | A worker sends `GOAWAY` and closes the connection             |
+| Waiting for                          | Time  | Action                                               |
+| ------------------------------------ | ----- | ---------------------------------------------------- |
+| TLS handshake message                | 10 s  | The poller closes the connection                     |
+| HTTP/1.1 request, or the rest of one | 5 s   | The poller closes the connection                     |
+| HTTP/1.1 client to read a response   | 30 s  | The poller closes the connection                     |
+| WebSocket frame                      | 30 s  | A worker sends a ping, or closes after two unanswered pings |
+| HTTP/2 activity                      | 30 s  | A worker sends `GOAWAY` and closes the connection    |
+
+Client sockets are non-blocking, so a client that is slow to finish the TLS handshake, to send a
+request or to read a response does not keep a worker. The exception is a WebSocket connection
+while a frame is being read or written: its socket is blocking, with the timeouts below.
 
 At most `max_connections` connections are parked at a time (fewer if the file descriptor limit is
-lower); beyond that a worker keeps the connection and blocks on it. Three cases still hold a
-worker: a TLS handshake in progress, an HTTP/1.1 client that sends its request slowly (up to
-10 seconds), and an HTTP/1.1 client that reads a response slowly.
+lower); beyond that a worker keeps the connection and waits on it.
 
 Connections that find no free worker wait in the queue. When the queue is full, plain HTTP
 connections receive `503 Service Unavailable` and are closed; HTTPS connections are closed without
@@ -125,8 +131,10 @@ interval, and `shutdown_server()` then:
 3. joins all workers, stops the idle poller and closes every connection parked in it, then closes
    the listening sockets, unmaps the cache and frees the TLS context.
 
-Open connections are cut off: HTTP/2 clients do not receive `GOAWAY`, and WebSocket clients
-usually do not receive a close frame.
+Connections parked in the idle poller are told before they are closed: WebSocket clients get a
+close frame with code 1001, HTTP/2 clients get `GOAWAY`, and TLS connections get a `close_notify`.
+Each is a single non-blocking write, so a client that is not reading misses it. A connection that
+a worker is serving at that moment is cut off without notice.
 
 ### Timeouts
 
@@ -135,7 +143,7 @@ usually do not receive a close frame.
 | `TLS_HANDSHAKE_TIMEOUT_SEC`  | 10 s  | Completing the TLS handshake                                |
 | `KEEP_ALIVE_TIMEOUT_SEC`     | 5 s   | Waiting for the next request on a keep-alive connection     |
 | `REQUEST_HEADER_TIMEOUT_SEC` | 10 s  | Delivering a complete header block once it has started      |
-| `SEND_TIMEOUT_SEC`           | 30 s  | A single blocked write to a slow client                     |
+| `SEND_TIMEOUT_SEC`           | 30 s  | A client that does not read any of a response               |
 | `HTTP2_IDLE_TIMEOUT_SEC`     | 30 s  | An HTTP/2 connection with no activity (then `GOAWAY`)       |
 | `WS_PING_INTERVAL_SEC`       | 30 s  | Silence on a WebSocket before the server sends a ping       |
 | `WS_MAX_MISSED_PINGS`        | 2     | Unanswered pings before a WebSocket is closed               |
@@ -289,6 +297,9 @@ For each request, the first matching rule decides the response:
 5. **Rate limit** exceeded: `429` with `Retry-After: 60`; the connection is closed.
 6. **Static file**.
 
+A header block must arrive within 10 seconds of its first byte; otherwise the request is answered
+with `408` and the connection is closed.
+
 ### Path mapping
 
 The request target is normalised by `sanitize_url()` before it is used:
@@ -300,15 +311,16 @@ The request target is normalised by `sanitize_url()` before it is used:
   character or a non-ASCII byte, or if the escape is malformed.
 - A target is rejected if it contains a `.` or `..` path segment, three or more consecutive dots,
   a raw backslash, a control character, a non-ASCII byte, or more than 20 slashes.
-- Other characters outside `A–Z a–z 0–9 - _ . ~` are removed silently. A request for `/a+b.html`
-  therefore looks up `/ab.html`. Use percent-encoding for such characters.
+- Other printable ASCII characters, such as `+`, `@` and `,`, are kept as they are. `/a+b.html`
+  and `/a%2Bb.html` both look up the file `a+b.html`.
 
 A rejected target is answered with `403` and logged under the `SECURITY` category.
 
 The normalised path is then opened relative to the web root:
 
-- `/` maps to `/index.html`. No other directory index is served: a request for a directory,
-  including `/docs/`, returns `403`. There are no directory listings.
+- A path that ends in `/` maps to the `index.html` in that directory: `/` to `/index.html`,
+  `/docs/` to `/docs/index.html`. A directory requested without the trailing slash (`/docs`)
+  returns `403`. There are no directory listings.
 - The file is opened with `openat2()` and `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, relative to a
   file descriptor for the web root. Symbolic links inside the web root are followed. A link that
   resolves outside the web root is refused by the kernel.
@@ -379,7 +391,8 @@ Strict-Transport-Security: max-age=31536000; includeSubDomains
   on `200` responses and on error and redirect responses, but not on `304` or on the `101`
   WebSocket handshake. `Strict-Transport-Security` is sent on plain HTTP responses too; browsers
   ignore it there.
-- No `Server` or `Date` header is sent on HTTP/1.1 responses.
+- Every HTTP/1.1 response except the `101` WebSocket handshake carries a `Date` header. No
+  `Server` header is sent.
 
 Error, redirect and rate-limit responses have a short `text/plain` body such as `404 Not Found`.
 
@@ -392,8 +405,9 @@ connection headers, and no body. `If-Modified-Since` is ignored. Range requests 
 
 ### File cache
 
-Files from 1 byte to 10 MiB are mapped into memory with `mmap()` and kept in a cache of up to 100
-entries (`cache_acquire()` in `src/performance.c`).
+Files from 1 byte to 10 MiB are copied into memory and kept in a cache of up to 100 entries
+(`cache_acquire()` in `src/performance.c`). The cache holds a copy, not a mapping of the file, so
+a file that is truncated or replaced on disk while it is being sent cannot crash the server.
 
 - Every lookup compares the cached size and modification time with a fresh `fstat()` of the open
   file. If either differs, the entry is replaced, so a changed file is never served from a stale
@@ -455,6 +469,11 @@ ram_factor  = min(1 + (ram_mb / 4096) × 2,      3)
 conn_factor = min(1 + max_connections / 2048,   2)
 ```
 
+The counters are kept in a table of fixed size (8192 slots), so memory use and the work per
+request do not grow with the number of client addresses. When more addresses are active within
+one minute than fit, the address whose window is oldest loses its place and starts a new window
+with its next request.
+
 | Machine                                    | Limit per minute |
 | ------------------------------------------ | ---------------- |
 | 1 CPU, 1 GiB RAM, `max_connections = 1024` | 281              |
@@ -475,11 +494,13 @@ answered with:
 
 ```
 HTTP/1.1 301 Moved Permanently
-Location: https://<server_name>[:<https_port>]<path>
+Location: https://<host>[:<https_port>]<path>[?<query>]
 ```
 
-The port is omitted when `https_port` is 443. The `Host` header is not used, so `server_name` must
-be the name clients should be sent to. The query string is not preserved.
+`<host>` is the host name from the request's `Host` header, without its port. If the header is
+missing or contains anything but letters, digits, `.`, `-` and an IPv6 literal in brackets,
+`server_name` is used instead. The port is omitted when `https_port` is 443. The query string is
+kept; a target with a space, control character or non-ASCII byte in it gets `400`.
 
 ---
 
@@ -580,8 +601,17 @@ Sec-WebSocket-Accept: <key>
 ```
 
 Upgrades are accepted on any path and on both ports (`ws://` on the HTTP port, `wss://` on the HTTPS
-port over HTTP/1.1). They bypass the HTTPS redirect and the rate limit. `Origin` is not checked,
-and no subprotocols or extensions are negotiated. WebSocket over HTTP/2 (RFC 8441) is not supported.
+port over HTTP/1.1). An upgrade request goes through these checks first:
+
+- With `use_https` set, an upgrade on the plain HTTP port gets the same `301` as any other request.
+- It counts against the per-IP rate limit and gets `429` when the limit is exceeded.
+- If the request has an `Origin` header, the host and port in it must equal the `Host` header;
+  otherwise the upgrade is refused with `403`. This stops pages on other sites from opening a
+  WebSocket to the server through a visitor's browser. Clients that send no `Origin`, such as
+  command line tools, are not affected. A page opened from a local file sends `Origin: null` and is
+  refused.
+
+No subprotocols or extensions are negotiated. WebSocket over HTTP/2 (RFC 8441) is not supported.
 
 ### Frames
 
@@ -681,7 +711,7 @@ method, target and status. HTTP/2 requests are logged as
 - If the log file's parent directory does not exist, it is created. Only one level is created, so
   `log_file = logs/carbon/server.log` requires `logs/` to exist.
 - When the file reaches 100 MiB it is rotated: `server.log` becomes `server.log.1`, `.1` becomes
-  `.2`, and so on. Four rotated files are kept.
+  `.2`, and so on. Five rotated files are kept.
 
 ---
 
@@ -754,9 +784,8 @@ HTTPS redirects unusable.
 - `MAX_THREADS=4`;
 - `read_only: true`, a 64 MB `tmpfs` at `/tmp`, `no-new-privileges` and all capabilities dropped.
 
-With `read_only: true`, the entrypoint cannot write `/app/server.conf`. Either mount a
-configuration file and set `KEEP_CONFIG=true`, or remove `read_only` if you want the file generated
-from the environment.
+With `read_only: true`, `/app/server.conf` cannot be written, so the entrypoint writes the
+generated configuration to `/tmp/server.conf` and starts the server with that file.
 
 ### HTTPS in a container
 
@@ -820,7 +849,7 @@ HTTP/2 code.
 
 ```c
 char* sanitize_url(const char* url);
-void get_mime_type(const char* filepath, char* out, size_t out_len);
+void get_mime_type(const char* filepath, const struct stat* st, char* out, size_t out_len);
 int open_static_file(const char* sanitized_url, char* filepath, size_t filepath_len,
                      struct stat* st, int* http_status);
 int check_rate_limit(uint32_t ip);
@@ -831,7 +860,7 @@ int is_supported_method(const char* method);
 | Function             | Behaviour                                                                 |
 | -------------------- | ------------------------------------------------------------------------- |
 | `sanitize_url`       | Returns a newly allocated normalised path, or `NULL` if the target is unsafe. The caller frees it. |
-| `get_mime_type`      | Writes the MIME type for `filepath` into `out`; always NUL-terminated.    |
+| `get_mime_type`      | Writes the MIME type for `filepath` into `out`; always NUL-terminated. For an unknown extension the content is sniffed with libmagic and the answer is remembered until the file's size or modification time (taken from `st`) changes. |
 | `open_static_file`   | Opens the regular file for a sanitised path. Returns an fd and fills `filepath` and `st`, or returns `-1` and sets `*http_status` (403, 404, 414 or 500). |
 | `check_rate_limit`   | Counts a request for `ip` (IPv4, network byte order). Returns `1` if allowed, `0` if over the limit. |
 | `should_compress`    | Returns `1` for MIME types worth compressing.                            |
@@ -946,7 +975,6 @@ void log_set_categories(LogCategory categories);
 void log_write(LogLevel level, LogCategory category, const char* file, int line,
                const char* func, const char* fmt, ...);
 void log_event(const char* message);            // legacy wrapper
-void log_secure(LogLevel level, LogCategory category, const char* fmt, ...);
 void log_perf_start(const char* operation);
 void log_perf_end(const char* operation);
 void log_hexdump(const char* label, const void* data, size_t len);
@@ -971,9 +999,16 @@ settings described in [Logging](#8-logging); these are not exposed in `server.co
 
 ### Connection I/O
 
-Request code must use the `conn_t` helpers declared in `conn.h` (`conn_read`, `conn_write_all`,
-`conn_write2`, `conn_send_file`). They choose between plain socket calls and OpenSSL based on
-`conn_t.ssl`. Do not call `send()` or `SSL_write()` directly from request handling.
+Request code must use the `conn_t` helpers declared in `conn.h`. They choose between plain socket
+calls and OpenSSL based on `conn_t.ssl`. Do not call `send()` or `SSL_write()` directly from
+request handling.
+
+Client sockets are non-blocking. `conn_read`, `conn_write_some`, `conn_write2_some` and
+`conn_sendfile_some` transfer what the socket takes at that moment; when it takes nothing they
+return `-1` with `errno == EAGAIN` and store the direction to wait for in `conn_t.want`. Code that
+can continue later parks the connection with `idle_park()` at that point. `conn_write_all`,
+`conn_write2` and `conn_send_file` finish the whole transfer and wait up to 30 seconds whenever
+the client is not reading; use them only for output that is small or cannot be resumed.
 
 ---
 
@@ -1093,7 +1128,8 @@ Check for `running = false` in the configuration.
 ### Every request returns `403`
 
 - The path contains a character the sanitiser rejects (see [Path mapping](#path-mapping)).
-- The request is for a directory. Only `/` maps to `index.html`.
+- The request is for a directory without a trailing slash, or the directory has no `index.html`
+  (that case returns `404`).
 - The file is a symlink that points outside the web root.
 - The server user cannot read the file.
 
@@ -1120,11 +1156,9 @@ for testing.
 
 ### Requests stall when many clients are connected
 
-Idle connections of any protocol do not occupy workers, up to `max_connections` of them. A worker
-is still held by a TLS handshake in progress and by an HTTP/1.1 client that is slow to send its
-request or read the response. If you have more idle connections than `max_connections`, raise it
-(and the file descriptor limit); otherwise raise `max_threads` (up to 64) or put a reverse proxy
-in front.
+Connections that are idle or waiting for a slow client do not occupy workers, up to
+`max_connections` of them. If you have more such connections than `max_connections`, raise it (and
+the file descriptor limit). If the workers are busy with real work, raise `max_threads` (up to 64).
 
 ### `Illegal instruction` on startup
 

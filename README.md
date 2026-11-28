@@ -28,8 +28,8 @@ HTTP/2 and WebSocket, using OpenSSL for TLS and nghttp2 for HTTP/2.
 - HTTP/1.1 with keep-alive and request pipelining
 - HTTPS through OpenSSL, with HTTP/2 negotiated over ALPN and HTTP/1.1 as the fallback
 - WebSocket (RFC 6455) over `ws://` and `wss://`, handled by a built-in echo endpoint
-- In-memory file cache (mmap, files up to 10 MB) that checks size and modification time on every
-  hit, so changed files are never served stale
+- In-memory file cache (files up to 10 MB) that checks size and modification time on every hit, so
+  changed files are never served stale
 - gzip compression for text, JSON, JavaScript, XML, SVG and WebAssembly, cached with the file
 - `ETag` and `Last-Modified` headers, with `304 Not Modified` for matching `If-None-Match`
   requests over HTTP/1.1
@@ -129,9 +129,11 @@ In production, use a certificate from a trusted CA such as [Let's Encrypt](https
 With `enable_websocket = true`, a request with a valid upgrade handshake is switched to the
 WebSocket protocol. The server echoes every text and binary message back to the client, pings idle
 connections every 30 seconds and closes connections that miss two pings. Client frames must be
-masked, as RFC 6455 requires.
+masked, as RFC 6455 requires. A browser page may only connect to the host it was loaded from: an
+upgrade whose `Origin` header names another host is refused with `403`.
 
-`www/websocket-test.html` is a small browser client. From the command line:
+`www/websocket-test.html` is a small browser client; open it through the server, not as a local
+file. From the command line:
 
 ```sh
 npx wscat -c ws://localhost:8080/
@@ -172,6 +174,7 @@ For HTTPS, mount your certificate and key as shown in the commented lines of `do
 | `make debug`                       | Debug build (`-g -O0 -DDEBUG`)                                   |
 | `make release`                     | The same flags from a clean tree, with the binary stripped       |
 | `make asan`                        | Build with AddressSanitizer and UndefinedBehaviorSanitizer       |
+| `make tsan`                        | Build with ThreadSanitizer                                       |
 | `make pgo`                         | Profile-guided build, trained by running the test suites         |
 | `make clean`                       | Remove object files and the binary                               |
 
@@ -186,7 +189,15 @@ The tests are black-box: they start a server and talk to it over the network.
 ```sh
 make test                                # HTTP checks on port 18080
 make test-tls                            # HTTPS, HTTP/2 and WSS checks on ports 18080 and 18443
-make asan && make test && make test-tls  # the same suites under sanitizers
+make stress                              # 20 s load test, then file descriptor and memory checks
+make asan && make test && make test-tls  # the same suites under ASan and UBSan
+make tsan && make test && make test-tls  # the same suites under ThreadSanitizer
+```
+
+To run a suite under valgrind, build with `make debug` and set `CARBON_TEST_WRAPPER`:
+
+```sh
+CARBON_TEST_WRAPPER="valgrind --leak-check=full" tests/run_tests.sh
 ```
 
 Set `CARBON_TEST_PORT` and `CARBON_TEST_HTTPS_PORT` to use other ports. To run the HTTP checks
@@ -200,8 +211,8 @@ python3 tests/smoke_test.py localhost 8080
 
 - Only `GET` and `HEAD` are served. Other methods get `405 Method Not Allowed` and the connection
   is closed.
-- Idle connections do not occupy worker threads, but a TLS handshake in progress does, and so does
-  an HTTP/1.1 client that sends its request or reads the response slowly.
+- A directory is served only through its `index.html` and only when the path ends in `/`. There
+  is no redirect from `/docs` to `/docs/`.
 - No range requests or directory listings. Conditional requests are limited to `If-None-Match` on
   HTTP/1.1; `If-Modified-Since` is ignored.
 - Static files only: no CGI, proxying or virtual hosts.

@@ -13,7 +13,9 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <magic.h>
+#include <malloc.h>
 #include <zlib.h>
+#include <time.h>
 
 #if defined(__linux__) && defined(__has_include)
 #if __has_include(<linux/openat2.h>)
@@ -32,6 +34,17 @@ static int www_root_fd = -1;
 static magic_t magic_cookie = NULL;
 static bool magic_failed = false;
 static pthread_mutex_t magic_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Results of content sniffing, one per slot; guarded by magic_mutex
+#define SNIFF_CACHE_SLOTS 256
+typedef struct
+{
+    char* path;
+    off_t size;
+    time_t mtime;
+    char mime[96];
+} sniffed_t;
+static sniffed_t sniff_cache[SNIFF_CACHE_SLOTS];
 
 const char* resolve_web_root(void)
 {
@@ -62,6 +75,11 @@ void http_common_cleanup(void)
     {
         magic_close(magic_cookie);
         magic_cookie = NULL;
+    }
+    for (int i = 0; i < SNIFF_CACHE_SLOTS; i++)
+    {
+        free(sniff_cache[i].path);
+        sniff_cache[i].path = NULL;
     }
     pthread_mutex_unlock(&magic_mutex);
 
@@ -112,7 +130,7 @@ static const struct
     {NULL, NULL}
 };
 
-void get_mime_type(const char* filepath, char* out, size_t out_len)
+void get_mime_type(const char* filepath, const struct stat* st, char* out, size_t out_len)
 {
     const char* slash = strrchr(filepath, '/');
     const char* base = slash ? slash + 1 : filepath;
@@ -131,9 +149,25 @@ void get_mime_type(const char* filepath, char* out, size_t out_len)
         }
     }
 
-    // Unknown extension: sniff the content with libmagic (not thread-safe, so serialised)
-    const char* mime = NULL;
+    // Unknown extension: sniff the content with libmagic. That is slow and
+    // leaves a lot of freed memory behind, so the answer is remembered until
+    // the file changes. libmagic is not thread-safe, hence the mutex.
+    unsigned slot = 0;
+    for (const char* p = filepath; *p; p++)
+        slot = slot * 31 + (unsigned char)*p;
+    slot %= SNIFF_CACHE_SLOTS;
+
     pthread_mutex_lock(&magic_mutex);
+    sniffed_t* known = &sniff_cache[slot];
+    if (known->path && known->size == st->st_size && known->mtime == st->st_mtime &&
+        strcmp(known->path, filepath) == 0)
+    {
+        snprintf(out, out_len, "%s", known->mime);
+        pthread_mutex_unlock(&magic_mutex);
+        return;
+    }
+
+    const char* mime = NULL;
     if (!magic_cookie && !magic_failed)
     {
         magic_cookie = magic_open(MAGIC_MIME_TYPE | MAGIC_ERROR);
@@ -150,7 +184,20 @@ void get_mime_type(const char* filepath, char* out, size_t out_len)
         mime = magic_file(magic_cookie, filepath);
     }
     snprintf(out, out_len, "%s", mime ? mime : "application/octet-stream");
+
+    char* path_copy = strdup(filepath);
+    if (path_copy)
+    {
+        free(known->path);
+        known->path = path_copy;
+        known->size = st->st_size;
+        known->mtime = st->st_mtime;
+        snprintf(known->mime, sizeof(known->mime), "%s", out);
+    }
     pthread_mutex_unlock(&magic_mutex);
+
+    // Hand the buffers libmagic just freed back to the kernel
+    malloc_trim(0);
 }
 
 int should_compress(const char* mime_type)
@@ -260,7 +307,11 @@ char* sanitize_url(const char* url)
             free(sanitized);
             return NULL;
         }
-        // Other printable characters (space, +, @, ...) are dropped silently
+        else
+        {
+            // Other printable characters (+, @, comma, ...) are part of the name
+            sanitized[j++] = c;
+        }
     }
 
     sanitized[j] = '\0';
@@ -346,16 +397,18 @@ static int open_in_webroot(const char* relative, const char* filepath, int* http
 int open_static_file(const char* sanitized_url, char* filepath, size_t filepath_len,
                      struct stat* st, int* http_status)
 {
-    const char* rel = (sanitized_url[0] == '/' && sanitized_url[1] == '\0') ? "/index.html" : sanitized_url;
+    // A path that names a directory ("/" or "/docs/") serves its index.html
+    size_t url_len = strlen(sanitized_url);
+    const char* index = (url_len > 0 && sanitized_url[url_len - 1] == '/') ? "index.html" : "";
 
-    int written = snprintf(filepath, filepath_len, "%s%s", www_root, rel);
+    int written = snprintf(filepath, filepath_len, "%s%s%s", www_root, sanitized_url, index);
     if (written < 0 || (size_t)written >= filepath_len)
     {
         *http_status = 414;
         return -1;
     }
 
-    int fd = open_in_webroot(rel + 1, filepath, http_status);
+    int fd = open_in_webroot(filepath + www_root_len + 1, filepath, http_status);
     if (fd < 0)
         return -1;
 
@@ -372,6 +425,66 @@ int open_static_file(const char* sanitized_url, char* filepath, size_t filepath_
         return -1;
     }
     return fd;
+}
+
+bool accepts_gzip(const char* accept_encoding)
+{
+    bool wildcard = false;
+    const char* p = accept_encoding;
+
+    while (*p)
+    {
+        while (*p == ' ' || *p == '\t' || *p == ',')
+            p++;
+        size_t item_len = strcspn(p, ",");
+        size_t name_len = strcspn(p, ";, \t");
+        if (name_len > item_len)
+            name_len = item_len;
+
+        bool is_gzip = (name_len == 4 && strncasecmp(p, "gzip", 4) == 0) ||
+                       (name_len == 6 && strncasecmp(p, "x-gzip", 6) == 0);
+        bool is_wildcard = name_len == 1 && p[0] == '*';
+
+        if (is_gzip || is_wildcard)
+        {
+            // Look for a "q=" parameter; a missing one means q=1
+            bool refused = false;
+            const char* q = memchr(p, ';', item_len);
+            while (q && q < p + item_len)
+            {
+                q++;
+                while (q < p + item_len && (*q == ' ' || *q == '\t'))
+                    q++;
+                if (q + 1 < p + item_len && (q[0] == 'q' || q[0] == 'Q') && q[1] == '=')
+                {
+                    refused = strtod(q + 2, NULL) <= 0.0;
+                    break;
+                }
+                q = memchr(q, ';', (size_t)(p + item_len - q));
+            }
+            if (is_gzip)
+                return !refused;
+            wildcard = !refused;
+        }
+        p += item_len;
+    }
+    return wildcard;
+}
+
+const char* http_date_now(void)
+{
+    static __thread time_t cached_at = 0;
+    static __thread char cached[40];
+
+    time_t now = time(NULL);
+    if (now != cached_at || !cached[0])
+    {
+        struct tm tm;
+        gmtime_r(&now, &tm);
+        strftime(cached, sizeof(cached), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+        cached_at = now;
+    }
+    return cached;
 }
 
 unsigned char* gzip_compress(const unsigned char* data, size_t size, size_t* compressed_size)

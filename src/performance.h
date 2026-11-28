@@ -19,6 +19,8 @@ typedef enum
     TASK_HTTP1,     // HTTP/1.1 connection coming back from the idle poller
     TASK_WEBSOCKET, // WebSocket connection coming back from the idle poller
     TASK_HTTP2,     // HTTP/2 connection coming back from the idle poller
+    TASK_TLS_HANDSHAKE, // TLS handshake waiting for the peer's next message
+    TASK_HTTP1_SEND,    // HTTP/1.1 response waiting for the peer to read
     TASK_KINDS
 } task_kind_t;
 
@@ -32,8 +34,8 @@ typedef struct connection_task_t
     task_kind_t kind;
     // The remaining fields are only used by resumed connections
     SSL* ssl;                   // Established TLS session, or NULL
-    int requests;               // HTTP/1.1 requests already served
-    void* state;                // Protocol state (WebSocket buffer, HTTP/2 session), or NULL
+    int requests;               // HTTP/1.1 requests already served (handshake: its deadline)
+    void* state;                // Protocol state (HTTP/1.1 buffers, WebSocket buffer, HTTP/2 session), or NULL
     void (*state_free)(void*);  // Releases state when the connection is dropped unserved
     bool timed_out;             // Resumed because its idle timeout expired, not because of I/O
     struct connection_task_t* next;

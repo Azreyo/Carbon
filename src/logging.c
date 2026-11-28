@@ -183,8 +183,15 @@ static void rotate_logs(void)
     }
     g_log_bytes = 0;
 
-    // Rotate existing backup files
+    // Keep max_backup_files old logs: file.1 is the newest, file.N the oldest
     char old_path[512], new_path[512];
+    if (g_log_config.max_backup_files <= 0)
+    {
+        unlink(g_log_config.log_file);
+        return;
+    }
+    snprintf(old_path, sizeof(old_path), "%s.%d", g_log_config.log_file, g_log_config.max_backup_files);
+    unlink(old_path);
     for (int i = g_log_config.max_backup_files - 1; i >= 0; i--)
     {
         if (i == 0)
@@ -196,15 +203,7 @@ static void rotate_logs(void)
             snprintf(old_path, sizeof(old_path), "%s.%d", g_log_config.log_file, i);
         }
         snprintf(new_path, sizeof(new_path), "%s.%d", g_log_config.log_file, i + 1);
-
-        if (i + 1 >= g_log_config.max_backup_files)
-        {
-            unlink(old_path);
-        }
-        else
-        {
-            rename(old_path, new_path);
-        }
+        rename(old_path, new_path);
     }
 }
 
@@ -405,54 +404,6 @@ void log_event(const char* message)
 {
     if (!message) return;
     log_write(LOG_LEVEL_INFO, LOG_CAT_GENERAL, NULL, 0, NULL, "%s", message);
-}
-
-// Secure logging - sanitizes potentially sensitive data
-void log_secure(const LogLevel level, const LogCategory category, const char* fmt, ...)
-{
-    char message[4096];
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(message, sizeof(message), fmt, args);
-    va_end(args);
-
-    // Sanitize common sensitive patterns
-    char* patterns[] = {
-        "password", "passwd", "pwd", "secret", "token", "key", "auth",
-        "credential", "credit", "ssn", "api_key", "apikey", NULL
-    };
-
-    char sanitized[4096];
-    strncpy(sanitized, message, sizeof(sanitized) - 1);
-    sanitized[sizeof(sanitized) - 1] = '\0';
-
-    // Convert to lowercase for pattern matching
-    char lower[4096];
-    for (size_t i = 0; i < strlen(sanitized) && i < sizeof(lower) - 1; i++)
-    {
-        lower[i] = tolower((unsigned char)sanitized[i]);
-    }
-    lower[strlen(sanitized)] = '\0';
-
-    // Check for sensitive patterns
-    bool has_sensitive = false;
-    for (int i = 0; patterns[i]; i++)
-    {
-        if (strstr(lower, patterns[i]))
-        {
-            has_sensitive = true;
-            break;
-        }
-    }
-
-    if (has_sensitive)
-    {
-        log_write(level, category, NULL, 0, NULL, "[REDACTED] Message contained sensitive data");
-    }
-    else
-    {
-        log_write(level, category, NULL, 0, NULL, "%s", sanitized);
-    }
 }
 
 void log_perf_start(const char* operation)

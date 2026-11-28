@@ -1,3 +1,5 @@
+#include <openssl/err.h>
+
 #include "http2.h"
 #include "http_common.h"
 #include "idle.h"
@@ -72,6 +74,7 @@ static ssize_t send_callback(nghttp2_session* session, const uint8_t* data,
 
     if (h2_session->ssl)
     {
+        ERR_clear_error(); // SSL_get_error() below reads this thread's error queue
         rv = SSL_write(h2_session->ssl, data, (int)length);
         if (rv <= 0)
         {
@@ -111,6 +114,7 @@ static ssize_t recv_callback(nghttp2_session* session, uint8_t* buf,
 
     if (h2_session->ssl)
     {
+        ERR_clear_error();
         rv = SSL_read(h2_session->ssl, buf, (int)length);
         if (rv < 0)
         {
@@ -151,11 +155,13 @@ static void submit_error(nghttp2_session* session, int32_t stream_id, int status
 {
     char status_str[4];
     snprintf(status_str, sizeof(status_str), "%d", status);
+    const char* date = http_date_now(); // nghttp2 copies header values
 
     nghttp2_nv hdrs[] = {
         NV(":status", status_str, 3),
         NV_LIT("content-type", "text/plain"),
         NV_LIT("content-length", "0"),
+        NV("date", date, strlen(date)),
         NV_LIT("x-content-type-options", "nosniff"),
     };
     if (status == 405)
@@ -163,6 +169,7 @@ static void submit_error(nghttp2_session* session, int32_t stream_id, int status
         nghttp2_nv hdrs405[] = {
             NV(":status", status_str, 3),
             NV_LIT("content-length", "0"),
+            NV("date", date, strlen(date)),
             NV_LIT("allow", "GET, HEAD"),
         };
         nghttp2_submit_response(session, stream_id, hdrs405, sizeof(hdrs405) / sizeof(hdrs405[0]), NULL);
@@ -204,7 +211,7 @@ static void serve_request(http2_session_t* h2_session, http2_stream_data_t* stre
         return;
     }
 
-    char filepath[1024];
+    char filepath[PATH_MAX];
     struct stat st;
     int status = 500;
     int fd = open_static_file(sanitized, filepath, sizeof(filepath), &st, &status);
@@ -216,15 +223,17 @@ static void serve_request(http2_session_t* h2_session, http2_stream_data_t* stre
         return;
     }
 
-    get_mime_type(filepath, stream_data->mime_type, sizeof(stream_data->mime_type));
+    get_mime_type(filepath, &st, stream_data->mime_type, sizeof(stream_data->mime_type));
     snprintf(stream_data->content_length, sizeof(stream_data->content_length), "%lld", (long long)st.st_size);
     snprintf(stream_data->etag, sizeof(stream_data->etag), "\"%llx-%llx\"",
              (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
     stream_data->fd = fd;
     stream_data->file_size = (size_t)st.st_size;
 
+    const char* date = http_date_now(); // nghttp2 copies header values
     nghttp2_nv hdrs[] = {
         NV_LIT(":status", "200"),
+        NV("date", date, strlen(date)),
         NV("content-type", stream_data->mime_type, strlen(stream_data->mime_type)),
         NV("content-length", stream_data->content_length, strlen(stream_data->content_length)),
         NV("etag", stream_data->etag, strlen(stream_data->etag)),
@@ -495,6 +504,13 @@ static void send_goaway(nghttp2_session* session)
         nghttp2_session_send(session);
 }
 
+void http2_goodbye(void* state)
+{
+    http2_session_t* h2_session = state;
+    if (h2_session && h2_session->session)
+        send_goaway(h2_session->session);
+}
+
 // Runs the session until it has nothing to do. Whenever the socket is not
 // ready the connection is handed to the idle poller (returns true), which
 // brings it back when the peer sends something, when the peer can take more
@@ -554,7 +570,7 @@ bool http2_serve(conn_t* c, http2_session_t* h2_session, bool timed_out)
             continue;
         }
 
-        if (idle_park(c, TASK_HTTP2, want_write, 0, h2_session, http2_session_free))
+        if (idle_park(c, TASK_HTTP2, IDLE_READ | (want_write ? IDLE_WRITE : 0), 0, h2_session, http2_session_free))
         {
             return true;
         }

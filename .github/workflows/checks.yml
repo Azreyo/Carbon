@@ -1,0 +1,102 @@
+name: Memory and load checks
+
+# Runs the test suites and the load test against instrumented builds:
+#   sanitizers  AddressSanitizer + LeakSanitizer + UBSan, and ThreadSanitizer
+#   valgrind    memcheck with leak checking on a debug build
+#   stress      load test on the optimised build; checks for leaked file
+#               descriptors and for memory that keeps growing
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [ main, dev ]
+  pull_request:
+    branches: [ main, dev ]
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEPS: >-
+    build-essential pkg-config libssl-dev libnghttp2-dev libmagic-dev zlib1g-dev
+    curl openssl python3
+
+jobs:
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: asan
+            name: ASan, LeakSanitizer and UBSan
+          - target: tsan
+            name: ThreadSanitizer
+    env:
+      ASAN_OPTIONS: detect_leaks=1
+      UBSAN_OPTIONS: print_stacktrace=1
+      TSAN_OPTIONS: second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $DEPS
+      - name: Lower ASLR entropy for the sanitizer runtimes
+        # Sanitizer builds can fail to start with the kernel default of 32 bits
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Build
+        run: make ${{ matrix.target }}
+      - name: HTTP tests
+        run: make test
+      - name: HTTPS, HTTP/2 and WSS tests
+        run: make test-tls
+      - name: Load test
+        run: make stress
+
+  valgrind:
+    name: Valgrind memcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARBON_TEST_WRAPPER: >-
+        valgrind --leak-check=full --show-leak-kinds=definite,indirect
+        --errors-for-leak-kinds=definite,indirect --num-callers=30
+      CARBON_STRESS_ARGS: --seconds 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $DEPS valgrind
+      - name: Build (debug, so valgrind reports have line numbers)
+        run: make debug
+      - name: HTTP tests
+        run: tests/run_tests.sh
+      - name: HTTPS, HTTP/2 and WSS tests
+        run: tests/tls_test.sh
+      - name: Load test
+        run: tests/run_tests.sh stress
+
+  stress:
+    name: Load test (optimised build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $DEPS
+      - name: Build
+        run: make
+      - name: Load test
+        run: make stress

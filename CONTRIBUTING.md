@@ -107,14 +107,15 @@ The repository does not contain a `.clang-format` file, so follow the existing c
 
 ## Conventions in the code base
 
-- **I/O.** Request code reads and writes through `conn_read`, `conn_write_all`, `conn_write2` and
-  `conn_send_file`, which handle both plain sockets and TLS. Do not call `send`, `recv`,
-  `SSL_read` or `SSL_write` directly.
+- **I/O.** Request code reads and writes through the `conn_*` functions in `src/conn.h`, which
+  handle both plain sockets and TLS. Do not call `send`, `recv`, `SSL_read` or `SSL_write`
+  directly.
 - **Shared request logic.** URL sanitising, opening files under the web root, MIME detection, rate
   limiting and the compression decision are declared in `src/http_common.h` and are used by both the
   HTTP/1.1 and HTTP/2 paths. Change security checks there, not in one protocol only.
-- **Blocking calls.** Every blocking read must have a timeout. A worker blocked forever is a
-  worker lost.
+- **Waiting on clients.** Client sockets are non-blocking. Code that would have to wait for a
+  client hands the connection to the idle poller with `idle_park()` and returns, so the worker can
+  serve someone else. Anything that does wait in a worker must have a timeout.
 - **Logging.** Use `LOG_ERROR`, `LOG_WARN`, `LOG_INFO`, `LOG_DEBUG` and `LOG_TRACE` with a
   `LOG_CAT_*` category. `log_event()` is kept only for old call sites.
 - **Adding a configuration key.** Four places need changes:
@@ -134,9 +135,15 @@ the network:
 ```sh
 make test                                # HTTP/1.1 checks on port 18080
 make test-tls                            # HTTPS, HTTP/2 and WSS checks on ports 18080 and 18443
+make stress                              # 20 s load test, then file descriptor and memory checks
 make asan && make test && make test-tls  # the same suites under ASan and UBSan
+make tsan && make test && make test-tls  # the same suites under ThreadSanitizer
 make clean && make                       # restore the normal build afterwards
 ```
+
+`make stress` works with any of these builds. To run a suite under valgrind, build with
+`make debug` and set `CARBON_TEST_WRAPPER="valgrind --leak-check=full"`. CI runs all of these on
+every push and pull request (`.github/workflows/checks.yml`).
 
 Set `CARBON_TEST_PORT` and `CARBON_TEST_HTTPS_PORT` to use other ports.
 
@@ -187,7 +194,8 @@ request.
 - Unit tests for the parser, URL sanitising and WebSocket framing
 - IPv6 support
 - Range requests (`206 Partial Content`) and `If-Modified-Since`
-- Non-blocking TLS handshakes and HTTP/1.1 request reads, so slow clients stop occupying worker threads
+- Non-blocking WebSocket frame I/O, so a slow frame stops occupying a worker thread
+- A per-client limit on open connections
 - Portability beyond Linux
 
 ## License

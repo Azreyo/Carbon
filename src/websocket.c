@@ -621,7 +621,7 @@ static bool ws_serve(conn_t* c, ws_session_t* s, bool timed_out)
         }
 
         if (!conn_readable(c, idle_linger_ms()) &&
-            idle_park(c, TASK_WEBSOCKET, false, 0, s, ws_session_free))
+            idle_park(c, TASK_WEBSOCKET, IDLE_READ, 0, s, ws_session_free))
         {
             return true;
         }
@@ -660,6 +660,9 @@ finish:
 
 bool handle_websocket(conn_t* c, const uint8_t* initial, size_t initial_len)
 {
+    // The frame loop reads and writes with socket timeouts, so it needs a
+    // blocking socket; HTTP/1.1 connections are non-blocking until here.
+    set_nonblocking(c->fd, false);
     set_socket_timeouts(c->fd, WS_PING_INTERVAL_SEC, SEND_TIMEOUT_SEC);
 
     ws_session_t* s = calloc(1, sizeof(*s));

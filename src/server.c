@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <signal.h>
+#include <time.h>
 #include <poll.h>
 #include <pthread.h>
 #include <fcntl.h>
@@ -31,7 +32,7 @@
 
 ServerConfig config;
 
-volatile sig_atomic_t server_running = 1;
+atomic_int server_running = 1;
 static int http_socket = -1;
 static int https_socket = -1;
 
@@ -57,53 +58,80 @@ static void close_connection(conn_t* c)
 
 // Serves a freshly accepted connection. Returns true if it was handed to the
 // idle poller, false if the caller must close it.
-static bool handle_connection(conn_t* c, bool is_https)
+static time_t monotonic_seconds(void)
 {
-    configure_client_socket(c->fd);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
 
-    if (is_https)
+// Runs the TLS handshake as far as the data received so far allows. While it
+// waits for the peer the connection sits in the idle poller, not in a worker.
+// deadline (CLOCK_MONOTONIC seconds) bounds the whole handshake.
+// Returns true when the connection was parked or handed on and parked there.
+static bool continue_tls_handshake(conn_t* c, time_t deadline)
+{
+    for (;;)
     {
-        c->ssl = tls_new_session(c->fd);
-        if (!c->ssl)
-        {
-            LOG_ERROR(LOG_CAT_SSL, "SSL_new failed");
-            return false;
-        }
+        ERR_clear_error();
+        int rc = SSL_accept(c->ssl);
+        if (rc == 1)
+            break;
 
-        set_socket_timeouts(c->fd, TLS_HANDSHAKE_TIMEOUT_SEC, SEND_TIMEOUT_SEC);
-        if (SSL_accept(c->ssl) <= 0)
+        int err = SSL_get_error(c->ssl, rc);
+        if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) || monotonic_seconds() >= deadline)
         {
             LOG_DEBUG(LOG_CAT_SSL, "TLS handshake with %s failed", c->client_ip_str);
             ERR_clear_error();
             SSL_set_quiet_shutdown(c->ssl, 1);
             return false;
         }
-        set_socket_timeouts(c->fd, KEEP_ALIVE_TIMEOUT_SEC, SEND_TIMEOUT_SEC);
 
-        const unsigned char* alpn = NULL;
-        unsigned int alpn_len = 0;
-        SSL_get0_alpn_selected(c->ssl, &alpn, &alpn_len);
-
-        if (config.enable_http2 && alpn && alpn_len == 2 && memcmp(alpn, "h2", 2) == 0)
+        c->want = err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+        if (conn_wait(c, idle_linger_ms()))
+            continue;
+        if (idle_park(c, TASK_TLS_HANDSHAKE, err == SSL_ERROR_WANT_READ ? IDLE_READ : IDLE_WRITE, (int)deadline,
+                      NULL, NULL))
+            return true;
+        // The poller is full: wait here, as a last resort
+        if (!conn_wait(c, (int)(deadline - monotonic_seconds()) * 1000))
         {
-            int flags = fcntl(c->fd, F_GETFL, 0);
-            if (flags != -1)
-                fcntl(c->fd, F_SETFL, flags | O_NONBLOCK);
-
-            http2_session_t* h2 = http2_session_new(c->fd, c->ssl, c->client_ip);
-            if (!h2)
-                return false;
-            LOG_DEBUG(LOG_CAT_HTTP, "%s HTTP/2 session started", c->client_ip_str);
-            return http2_serve(c, h2, false);
+            SSL_set_quiet_shutdown(c->ssl, 1);
+            return false;
         }
     }
 
-    return handle_http1(c, 0);
+    const unsigned char* alpn = NULL;
+    unsigned int alpn_len = 0;
+    SSL_get0_alpn_selected(c->ssl, &alpn, &alpn_len);
+
+    if (config.enable_http2 && alpn && alpn_len == 2 && memcmp(alpn, "h2", 2) == 0)
+    {
+        http2_session_t* h2 = http2_session_new(c->fd, c->ssl, c->client_ip);
+        if (!h2)
+            return false;
+        LOG_DEBUG(LOG_CAT_HTTP, "%s HTTP/2 session started", c->client_ip_str);
+        return http2_serve(c, h2, false);
+    }
+    return handle_http1(c, 0, NULL);
 }
 
-// ---------------------------------------------------------------------------
-// Worker pool and listeners
-// ---------------------------------------------------------------------------
+// Entry point for a freshly accepted (non-blocking) socket
+static bool handle_connection(conn_t* c, bool is_https)
+{
+    configure_client_socket(c->fd);
+
+    if (!is_https)
+        return handle_http1(c, 0, NULL);
+
+    c->ssl = tls_new_session(c->fd);
+    if (!c->ssl)
+    {
+        LOG_ERROR(LOG_CAT_SSL, "SSL_new failed");
+        return false;
+    }
+    return continue_tls_handshake(c, monotonic_seconds() + TLS_HANDSHAKE_TIMEOUT_SEC);
+}
 
 static void* worker_thread(void* arg)
 {
@@ -137,7 +165,11 @@ static void* worker_thread(void* arg)
         switch (t.kind)
         {
         case TASK_HTTP1:
-            parked = handle_http1(&c, t.requests);
+        case TASK_HTTP1_SEND:
+            parked = handle_http1(&c, t.requests, t.state);
+            break;
+        case TASK_TLS_HANDSHAKE:
+            parked = continue_tls_handshake(&c, (time_t)t.requests);
             break;
         case TASK_WEBSOCKET:
             parked = ws_resume(&c, t.state, t.timed_out);
@@ -250,7 +282,8 @@ static void* listener_thread(void* arg)
 
         struct sockaddr_in client_addr;
         socklen_t addr_len = sizeof(client_addr);
-        int client_fd = accept4(la->listen_fd, (struct sockaddr*)&client_addr, &addr_len, SOCK_CLOEXEC);
+        int client_fd = accept4(la->listen_fd, (struct sockaddr*)&client_addr, &addr_len,
+                                SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (client_fd < 0)
         {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED)

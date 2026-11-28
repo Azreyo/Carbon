@@ -3,6 +3,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
@@ -10,6 +11,7 @@
 #include <openssl/ssl.h>
 
 #include "idle.h"
+#include "http2.h"
 #include "server_config.h"
 #include "logging.h"
 
@@ -48,6 +50,10 @@ static int idle_timeout_sec(task_kind_t kind)
         return WS_PING_INTERVAL_SEC;
     case TASK_HTTP2:
         return HTTP2_IDLE_TIMEOUT_SEC;
+    case TASK_TLS_HANDSHAKE:
+        return TLS_HANDSHAKE_TIMEOUT_SEC;
+    case TASK_HTTP1_SEND:
+        return SEND_TIMEOUT_SEC;
     default:
         return KEEP_ALIVE_TIMEOUT_SEC;
     }
@@ -76,8 +82,8 @@ static void unlink_entry(idle_conn_t* e)
     idle_count--;
 }
 
-// Closes a connection nobody is waiting on. No close_notify, WebSocket close
-// frame or GOAWAY is sent: the poller thread must never block on a peer.
+// Closes a connection nobody is waiting on. Nothing is sent to the peer: the
+// poller thread must never block on one. Shutdown uses farewell_entry().
 static void discard_entry(idle_conn_t* e)
 {
     if (e->task.state && e->task.state_free)
@@ -89,6 +95,34 @@ static void discard_entry(idle_conn_t* e)
     }
     close(e->task.socket_fd);
     free(e);
+}
+
+// Closes a parked connection at shutdown and tells the peer why: a WebSocket
+// close frame (1001, going away), an HTTP/2 GOAWAY and, over TLS, a
+// close_notify. Each is one non-blocking write; a peer that is not reading
+// just misses it.
+static void farewell_entry(idle_conn_t* e)
+{
+    int fd = e->task.socket_fd;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags != -1 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0)
+    {
+        if (e->task.kind == TASK_WEBSOCKET)
+        {
+            static const unsigned char going_away[] = {0x88, 0x02, 0x03, 0xE9};
+            if (e->task.ssl)
+                SSL_write(e->task.ssl, going_away, sizeof(going_away));
+            else
+                send(fd, going_away, sizeof(going_away), MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
+        else if (e->task.kind == TASK_HTTP2)
+        {
+            http2_goodbye(e->task.state);
+        }
+        if (e->task.ssl && SSL_is_init_finished(e->task.ssl))
+            SSL_shutdown(e->task.ssl);
+    }
+    discard_entry(e);
 }
 
 // Gives the connection back to the workers.
@@ -170,16 +204,16 @@ static void* idle_poller(void* arg)
             handle_event(e, events[i].events);
         }
 
-        // Idle HTTP/1.1 connections are closed. WebSocket and HTTP/2
-        // connections go back to a worker, which sends a ping or GOAWAY.
+        // WebSocket and HTTP/2 connections go back to a worker, which sends a
+        // ping or GOAWAY. Everything else that ran out of time is closed.
         time_t now = monotonic_seconds();
         idle_conn_t* e;
         while ((e = pop_expired(now)) != NULL)
         {
-            if (e->task.kind == TASK_HTTP1)
-                discard_entry(e);
-            else
+            if (e->task.kind == TASK_WEBSOCKET || e->task.kind == TASK_HTTP2)
                 resume_entry(e, true);
+            else
+                discard_entry(e);
         }
     }
     return NULL;
@@ -219,7 +253,7 @@ int idle_linger_ms(void)
     return task_queue_length(resume_queue) == 0 ? IDLE_LINGER_MS : 0;
 }
 
-bool idle_park(const conn_t* c, task_kind_t kind, bool want_write, int requests, void* state,
+bool idle_park(const conn_t* c, task_kind_t kind, int events, int requests, void* state,
                void (*state_free)(void*))
 {
     if (!poller_started || !server_running)
@@ -238,8 +272,12 @@ bool idle_park(const conn_t* c, task_kind_t kind, bool want_write, int requests,
     e->task.state_free = state_free;
     e->deadline = monotonic_seconds() + idle_timeout_sec(kind);
 
-    struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT, .data.ptr = e};
-    if (want_write)
+    // A connection that only waits to write must not wake up for input it
+    // is not going to read yet, or it would bounce between poller and worker.
+    struct epoll_event ev = {.events = EPOLLONESHOT, .data.ptr = e};
+    if (events & IDLE_READ)
+        ev.events |= EPOLLIN | EPOLLRDHUP;
+    if (events & IDLE_WRITE)
         ev.events |= EPOLLOUT;
 
     // The entry is registered under the lock: once epoll knows it, the poller
@@ -280,7 +318,7 @@ void idle_shutdown(void)
         while (e)
         {
             idle_conn_t* next = e->next;
-            discard_entry(e);
+            farewell_entry(e);
             e = next;
         }
     }

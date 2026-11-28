@@ -1,6 +1,7 @@
 #ifndef HTTP_COMMON_H
 #define HTTP_COMMON_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/stat.h>
@@ -24,8 +25,9 @@ void http_common_cleanup(void);
 // request target is unsafe. Query strings and fragments are dropped.
 char* sanitize_url(const char* url);
 
-// Writes the MIME type for a file path into out (always NUL-terminated).
-void get_mime_type(const char* filepath, char* out, size_t out_len);
+// Writes the MIME type for a file into out (always NUL-terminated). st is the
+// file's fstat() result; it tells when a remembered answer is out of date.
+void get_mime_type(const char* filepath, const struct stat* st, char* out, size_t out_len);
 
 // Opens the regular file that a sanitized URL maps to inside the web root.
 // Returns an fd >= 0 and fills st and filepath; otherwise returns -1 and sets
@@ -35,6 +37,14 @@ int open_static_file(const char* sanitized_url, char* filepath, size_t filepath_
 
 // Returns 1 if a body of this MIME type is worth gzip-compressing.
 int should_compress(const char* mime_type);
+
+// Returns true if an Accept-Encoding value allows a gzip response. "gzip;q=0"
+// and "*;q=0" (without a gzip entry of its own) refuse it.
+bool accepts_gzip(const char* accept_encoding);
+
+// Current time in the format of the Date header. The string belongs to the
+// calling thread and stays valid until its next call.
+const char* http_date_now(void);
 
 // Returns 1 if the HTTP method is one the server serves (GET or HEAD).
 int is_supported_method(const char* method);
