@@ -196,8 +196,11 @@ void get_mime_type(const char* filepath, const struct stat* st, char* out, size_
     }
     pthread_mutex_unlock(&magic_mutex);
 
-    // Hand the buffers libmagic just freed back to the kernel
+#ifdef __GLIBC__
+    // Hand the buffers libmagic just freed back to the kernel (glibc only;
+    // musl, used by the Docker image, has no malloc_trim)
     malloc_trim(0);
+#endif
 }
 
 int should_compress(const char* mime_type)
