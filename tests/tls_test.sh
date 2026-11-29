@@ -11,8 +11,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HTTP_PORT="${CARBON_TEST_PORT:-18080}"
 HTTPS_PORT="${CARBON_TEST_HTTPS_PORT:-18443}"
 RUN_DIR="$(mktemp -d)"
+BACKEND_PORT="${CARBON_TEST_BACKEND_PORT:-18081}"
 SERVER_PID=""
-trap '[ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null; [ -n "$SERVER_PID" ] && wait "$SERVER_PID" 2>/dev/null; rm -rf "$RUN_DIR"' EXIT
+BACKEND_PID=""
+trap 'for p in "$SERVER_PID" "$BACKEND_PID"; do if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi; done; rm -rf "$RUN_DIR"' EXIT
 
 mkdir -p "$RUN_DIR/log" "$RUN_DIR/www" "$RUN_DIR/ssl"
 cp "$ROOT"/www/* "$RUN_DIR/www/"
@@ -34,9 +36,16 @@ log_mode = classic
 www_path = www
 ssl_cert_path = ssl/cert.pem
 ssl_key_path = ssl/key.pem
+proxy_pass = /proxy/ http://127.0.0.1:$BACKEND_PORT/
 EOF
 
 cd "$RUN_DIR"
+python3 "$ROOT/tests/proxy_backend.py" "$BACKEND_PORT" > backend.out 2>&1 &
+BACKEND_PID=$!
+for _ in $(seq 1 50); do
+    if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $BACKEND_PORT), timeout=1).close()" 2>/dev/null; then break; fi
+    sleep 0.1
+done
 # shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
 $WRAPPER "$ROOT/server" server.conf > server.out 2>&1 &
 SERVER_PID=$!
@@ -86,6 +95,19 @@ check "WebSocket upgrade over plain HTTP is redirected too" "301" \
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://127.0.0.1:$HTTP_PORT/")"
 check "HTTP/2 response has a Date header" "1" \
     "$($C --http2 -o /dev/null -D - $BASE/index.html | grep -ci '^date: .* GMT')"
+
+# Reverse proxy over TLS: HTTP/1.1 is proxied; HTTP/2 requests for a proxied
+# path are refused with HTTP_1_1_REQUIRED, so curl either retries over HTTP/1.1
+# (pong) or reports a stream error. Only a hang or a wrong body fails.
+check "proxy over HTTPS (HTTP/1.1)" "pong" "$($C --http1.1 $BASE/proxy/ping)"
+H2_PROXY="$(curl -sk --max-time 10 --http2 $BASE/proxy/ping 2>&1; echo " rc=$?")"
+case "$H2_PROXY" in
+    pong*rc=0) h2_ok=ok ;;
+    *rc=28) h2_ok="timeout" ;;
+    *rc=92*|*HTTP_1_1_REQUIRED*|*"stream"*|*rc=16*) h2_ok=ok ;;
+    *) h2_ok="unexpected: $H2_PROXY" ;;
+esac
+check "proxy over HTTP/2 falls back or is refused, never hangs" "ok" "$h2_ok"
 
 # Idle TCP connections to the TLS port (no ClientHello) must not block the pool
 python3 - "$HTTPS_PORT" <<'EOF' &

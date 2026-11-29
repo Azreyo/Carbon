@@ -20,4 +20,9 @@
 // socket, the TLS session and state.
 bool handle_http1(conn_t* c, int requests_done, void* state);
 
+// Builds the state for handle_http1() from input that was read past the end
+// of a proxied request. Returns NULL when len is 0 (no state is needed); sets
+// *failed if the state could not be allocated.
+void* http1_state_from_pending(const char* data, size_t len, bool* failed);
+
 #endif

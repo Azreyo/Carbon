@@ -15,6 +15,7 @@ HTTP/2 and WebSocket, using OpenSSL for TLS and nghttp2 for HTTP/2.
 - [Configuration](#configuration)
 - [HTTPS and HTTP/2](#https-and-http2)
 - [WebSocket](#websocket)
+- [Reverse proxy](#reverse-proxy)
 - [Docker](#docker)
 - [Building](#building)
 - [Testing](#testing)
@@ -28,6 +29,8 @@ HTTP/2 and WebSocket, using OpenSSL for TLS and nghttp2 for HTTP/2.
 - HTTP/1.1 with keep-alive and request pipelining
 - HTTPS through OpenSSL, with HTTP/2 negotiated over ALPN and HTTP/1.1 as the fallback
 - WebSocket (RFC 6455) over `ws://` and `wss://`, handled by a built-in echo endpoint
+- Reverse proxy: forwards path prefixes to plain-HTTP backends, with streamed responses and
+  strict request framing checks
 - In-memory file cache (files up to 10 MB) that checks size and modification time on every hit, so
   changed files are never served stale
 - gzip compression for text, JSON, JavaScript, XML, SVG and WebAssembly, cached with the file
@@ -95,6 +98,9 @@ quoted, and booleans accept `true`/`false`, `yes`/`no`, `on`/`off` and `1`/`0`.
 | `log_mode`         | `classic`           | `off`, `classic`, `debug` or `advanced`                                             |
 | `ssl_cert_path`    | `ssl/cert/cert.pem` | TLS certificate (PEM)                                                               |
 | `ssl_key_path`     | `ssl/key/key.key`   | TLS private key (PEM)                                                               |
+| `proxy_pass`       | none                | `<prefix> <url>`; repeatable, up to 16. See [Reverse proxy](#reverse-proxy)         |
+| `proxy_timeout`    | `60`                | Seconds a backend may take to accept the connection or send more data (then 504)    |
+| `proxy_max_body`   | `10485760`          | Largest request body in bytes forwarded to a backend (larger gets 413)              |
 
 The full reference, including log modes and internals, is in [DOCUMENTATION.md](DOCUMENTATION.md).
 
@@ -138,6 +144,26 @@ file. From the command line:
 ```sh
 npx wscat -c ws://localhost:8080/
 ```
+
+## Reverse proxy
+
+`proxy_pass` forwards requests below a path prefix to a backend:
+
+```conf
+proxy_pass = /api/ http://127.0.0.1:3000/
+```
+
+`/api/users?id=1` reaches the backend as `/users?id=1`. The longest matching prefix wins. Without
+a path in the URL (`http://127.0.0.1:3000`) the request target is forwarded unchanged. Carbon adds
+`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, replacing any values the client
+sent. Responses are streamed to the client. Proxied responses do not get the security headers that
+Carbon adds to static files. In Docker, set `PROXY_PASS="/api/ http://backend:3000/"`; separate
+several routes with `;`.
+
+Limitations: backends must be plain HTTP over IPv4, and the host name is resolved once at startup.
+Proxied paths are not served over HTTP/2 (the client is told to retry over HTTP/1.1), WebSocket
+upgrades are not proxied, every request opens a new backend connection, and there is no load
+balancing or health checking. Details are in [DOCUMENTATION.md](DOCUMENTATION.md#reverse-proxy).
 
 ## Docker
 
@@ -209,13 +235,13 @@ python3 tests/smoke_test.py localhost 8080
 
 ## Limitations
 
-- Only `GET` and `HEAD` are served. Other methods get `405 Method Not Allowed` and the connection
+- Static paths serve only `GET` and `HEAD`. Other methods get `405 Method Not Allowed` and the connection
   is closed.
 - A directory is served only through its `index.html` and only when the path ends in `/`. There
   is no redirect from `/docs` to `/docs/`.
 - No range requests or directory listings. Conditional requests are limited to `If-None-Match` on
   HTTP/1.1; `If-Modified-Since` is ignored.
-- Static files only: no CGI, proxying or virtual hosts.
+- No CGI or virtual hosts. Proxying is limited as described under [Reverse proxy](#reverse-proxy).
 
 ## Project layout
 
@@ -229,6 +255,7 @@ src/
   websocket.c       WebSocket handshake, frame encoding and the echo handler
   performance.c     task queue and file cache
   idle.c            epoll poller for connections with nothing to do
+  proxy.c           reverse proxy to plain-HTTP backends
   http_common.c     helpers shared by the HTTP/1.1 and HTTP/2 code paths
   rate_limit.c      per-IP rate limiting
   config_parser.c   server.conf parser

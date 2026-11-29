@@ -49,8 +49,9 @@ Out of scope:
 
 ### Request handling
 
-- Only `GET` and `HEAD` are served. Any other method gets `405` and the connection is closed;
-  request bodies are never read.
+- Static paths serve only `GET` and `HEAD`. Any other method gets `405` and the connection is
+  closed; request bodies are never read. Paths under a `proxy_pass` prefix are handled as
+  described under [Reverse proxy](#reverse-proxy).
 - Request paths are normalised and then opened with `openat2(RESOLVE_BENEATH)` relative to the web
   root, with a `realpath` check as a fallback on kernels without `openat2`. Neither `..` segments
   nor symlinks can reach files outside the web root.
@@ -64,6 +65,33 @@ Out of scope:
   the timeout above closes it.
 - The HTTPS redirect sends the client to the host named in its `Host` header only if that header
   is a plain host name or IP literal; otherwise `server_name` is used.
+
+### Reverse proxy
+
+Requests under a `proxy_pass` prefix are checked more strictly than static ones, to prevent request
+smuggling and header spoofing towards the backend. A proxied request is rejected with `400` if it
+has:
+
+- both `Content-Length` and `Transfer-Encoding`;
+- duplicate `Content-Length` headers with different values, or a non-numeric `Content-Length`;
+- a `Transfer-Encoding` other than exactly `chunked`;
+- a duplicate `Host` header, or (HTTP/1.1) no `Host` header;
+- folded header lines, a header line without a name, or non-token characters before the colon;
+- control characters in a header value;
+- a path containing `.` or `..` segments (also written as `%2e`), a backslash or `#`.
+
+Chunked request bodies must be in canonical form, without chunk extensions or trailers. Carbon
+rewrites the framing headers in one canonical form before forwarding.
+
+Hop-by-hop headers are removed in both directions. Client-sent `X-Forwarded-For`,
+`X-Forwarded-Proto`, `X-Forwarded-Host`, `Forwarded` and `X-Real-IP` are dropped and replaced with
+values set by Carbon, so a backend can trust them as long as the connection comes from Carbon.
+Request bodies are limited by `proxy_max_body`, and a backend that stays silent for longer than
+`proxy_timeout` is answered with `504`.
+
+Proxied responses do not receive the security headers listed under
+[Response headers](#response-headers); the backend is responsible for them. The connection to the
+backend is plain HTTP, so keep backends on a loopback or otherwise trusted network.
 
 ### Rate limiting
 
@@ -161,6 +189,8 @@ read-only root filesystem.
 
 ## Known limitations
 
+- A client that disconnects while a proxied request is in progress is noticed only when the backend
+  answers or `proxy_timeout` expires. Each proxied exchange in flight uses two file descriptors.
 - Carbon has not had an external security audit.
 - At most `max_connections` connections wait in the poller at a time. This is a global limit, not
   a per-client one, and rate limiting counts requests, not connections. A client that opens that

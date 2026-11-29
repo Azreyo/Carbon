@@ -78,6 +78,22 @@ EOF
         echo "ERROR: Failed to write configuration file"
         exit 1
     fi
+
+    # Reverse proxy: PROXY_PASS holds routes separated by ';', each "<prefix> <url>"
+    {
+        echo ""
+        echo "# Reverse proxy"
+        echo "proxy_timeout = ${PROXY_TIMEOUT:-60}"
+        echo "proxy_max_body = ${PROXY_MAX_BODY:-10485760}"
+        OLD_IFS="$IFS"
+        IFS=';'
+        for route in ${PROXY_PASS:-}; do
+            # Trim surrounding whitespace; skip empty entries
+            route=$(echo "$route" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ -n "$route" ]; then echo "proxy_pass = $route"; fi
+        done
+        IFS="$OLD_IFS"
+    } >> "$CONFIG_FILE"
 }
 
 # Validate SSL certificates if HTTPS is enabled
@@ -128,6 +144,9 @@ print_banner() {
     echo " HTTP/2:     ${ENABLE_HTTP2}"
     echo " WebSocket:  ${ENABLE_WEBSOCKET}"
     echo " Log Mode:   ${LOG_MODE:-classic}"
+    if [ -n "${PROXY_PASS:-}" ]; then
+        echo " Proxy:      ${PROXY_PASS}"
+    fi
     echo "========================================"
 }
 

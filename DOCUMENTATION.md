@@ -33,7 +33,8 @@ Carbon is a static file server. It serves files from one directory (the web root
 - HTTP/2 over TLS, negotiated with ALPN (via nghttp2)
 - WebSocket (RFC 6455) over plain HTTP and over HTTPS, as an echo endpoint
 
-Only `GET` and `HEAD` are served. Carbon does not run scripts, proxy requests, list directories or
+Static paths serve only `GET` and `HEAD`. Paths under a configured `proxy_pass` prefix are forwarded
+to a backend (see [Reverse proxy](#reverse-proxy)). Carbon does not run scripts, list directories or
 host more than one site.
 
 ### Requirements
@@ -220,6 +221,9 @@ Each recognised key is echoed to standard output as it is read, for example
 | `verbose`          | boolean | –                   | Legacy: `true` sets `log_mode = classic`, `false` sets `off` |
 | `ssl_cert_path`    | string  | `ssl/cert/cert.pem` | PEM certificate, optionally followed by the chain |
 | `ssl_key_path`     | string  | `ssl/key/key.key`   | PEM private key                                |
+| `proxy_pass`       | string  | –                   | `<prefix> <url>`; may be repeated up to 16 times. See [Reverse proxy](#reverse-proxy) |
+| `proxy_timeout`    | integer | `60`                | Seconds (1–3600) a backend may take to accept the connection or send more data |
+| `proxy_max_body`   | integer | `10485760`          | Largest request body in bytes forwarded to a backend |
 | `running`          | boolean | `true`              | If `false`, the server exits immediately with a failure status |
 
 Notes:
@@ -245,6 +249,8 @@ These checks run after the whole file has been read, so keys may appear in any o
 | `www_path` missing or not a directory                 | Error, exit                       |
 | `use_https = true` and the certificate or key cannot be loaded, or they do not match | Error, exit |
 | `running = false`                                     | Exit (checked while parsing)      |
+| Invalid `proxy_pass` line, more than 16 of them, or `proxy_timeout` outside 1–3600 or negative `proxy_max_body` | Error, exit |
+| A `proxy_pass` host name that cannot be resolved      | Error, exit                       |
 
 ### Example
 
@@ -267,6 +273,11 @@ log_file = log/server.log
 log_mode = classic
 ssl_cert_path = ssl/cert/cert.pem
 ssl_key_path = ssl/key/key.key
+
+# Reverse proxy
+proxy_pass = /api/ http://127.0.0.1:3000/
+proxy_timeout = 60
+proxy_max_body = 10485760
 ```
 
 ---
@@ -288,6 +299,9 @@ ssl_key_path = ssl/key/key.key
 
 For each request, the first matching rule decides the response:
 
+0. **Reverse proxy**, if the target matches a `proxy_pass` prefix: the HTTPS redirect and the rate
+   limit below apply, then the request is forwarded and none of the other rules are used. See
+   [Reverse proxy](#reverse-proxy).
 1. **WebSocket upgrade**, if `enable_websocket` is set and the request has `Connection: upgrade` and
    `Upgrade: websocket`. See [WebSocket](#7-websocket).
 2. **Method** other than `GET` or `HEAD`: `405` with `Allow: GET, HEAD`; the connection is closed.
@@ -450,8 +464,12 @@ HTTP/2 responses are never compressed.
 | `408`  | Header block not completed in time                              |
 | `414`  | Request target or resolved path too long                        |
 | `429`  | Per-IP rate limit exceeded                                      |
+| `413`  | Proxied request body larger than `proxy_max_body`               |
+| `417`  | Proxied request with an `Expect` value other than `100-continue` |
 | `431`  | Header block larger than 16 KiB                                 |
 | `500`  | Unexpected error opening the file                               |
+| `502`  | Proxy backend unreachable, refused the connection or sent an unusable response |
+| `504`  | Proxy backend silent for longer than `proxy_timeout`            |
 | `503`  | Worker queue full (plain HTTP only)                             |
 | `505`  | HTTP version other than 1.x                                     |
 
@@ -501,6 +519,87 @@ Location: https://<host>[:<https_port>]<path>[?<query>]
 missing or contains anything but letters, digits, `.`, `-` and an IPv6 literal in brackets,
 `server_name` is used instead. The port is omitted when `https_port` is 443. The query string is
 kept; a target with a space, control character or non-ASCII byte in it gets `400`.
+
+### Reverse proxy
+
+`proxy_pass` forwards requests below a path prefix to a backend instead of serving a file.
+
+```conf
+proxy_pass = /api/ http://127.0.0.1:3000/
+proxy_timeout = 60
+proxy_max_body = 10485760
+```
+
+**Syntax.** `proxy_pass = <prefix> <url>`, where `<url>` is `http://host[:port][/path]`. The line
+may be repeated, up to 16 times. Only plain HTTP backends over IPv4 are supported. The port
+defaults to 80. The host name is resolved once at startup, and the server does not start if it
+cannot be resolved. An invalid line or an out-of-range value also stops the server at startup.
+
+**Matching.** The route with the longest matching prefix wins. A prefix ending in `/` matches
+everything below it, so `/api/` does not match `/api`. A prefix without a trailing slash matches
+the path itself, paths below it and the path with a query string: `/api` matches `/api`,
+`/api/users` and `/api?x=1`, but not `/apiary`.
+
+**Path rewriting.** If the URL has a path part, the matched prefix is replaced by it. With the
+example above, `/api/users?id=1` reaches the backend as `/users?id=1`. If the URL has no path
+part (`http://127.0.0.1:3000`), the request target is forwarded unchanged.
+
+**Scope.** Proxying applies to HTTP/1.0 and HTTP/1.1 clients, over plain HTTP and over HTTPS. TLS
+ends at Carbon; the connection to the backend is plain HTTP. On a proxied path every method except
+`CONNECT` and `TRACE` (`405`) is forwarded, with the request body (`Content-Length` or chunked).
+Static paths are unchanged and still serve only `GET` and `HEAD`. The HTTPS redirect and the
+per-IP rate limit apply to proxied requests in the same way as to static ones.
+
+**Request headers.** Carbon removes the hop-by-hop headers `Connection`, `Keep-Alive`,
+`Proxy-Connection`, `TE`, `Trailer`, `Upgrade`, `Proxy-Authorization` and `Proxy-Authenticate`, and
+every header named in `Connection`. It also drops any client-sent `X-Forwarded-For`,
+`X-Forwarded-Proto`, `X-Forwarded-Host`, `Forwarded` and `X-Real-IP`, and adds its own:
+
+| Header              | Value                       |
+| ------------------- | --------------------------- |
+| `X-Forwarded-For`   | The client IP address       |
+| `X-Forwarded-Proto` | `http` or `https`           |
+| `X-Forwarded-Host`  | The original `Host` header  |
+
+The original `Host` header is passed on. `Expect: 100-continue` is answered by Carbon itself. Every
+request uses a new backend connection and carries `Connection: close`.
+
+**Responses.** The response is streamed to the client, not buffered, whether the backend frames it
+with `Content-Length`, with chunked encoding or by closing the connection. Hop-by-hop response
+headers are removed. Carbon does not add the security headers it sends with static files
+(`Content-Security-Policy` and the others); setting them is up to the backend. Client keep-alive
+and pipelining continue to work after a proxied response.
+
+**Errors produced by Carbon.**
+
+| Status | Cause                                                                          |
+| ------ | ------------------------------------------------------------------------------ |
+| `400`  | Ambiguous or malformed request framing or headers (see [SECURITY.md](SECURITY.md)) |
+| `413`  | Request body larger than `proxy_max_body`                                      |
+| `417`  | `Expect` with a value other than `100-continue`                                |
+| `431`  | Header block larger than 16 KiB                                                |
+| `502`  | Backend refused the connection, is unreachable or sent an unusable response    |
+| `504`  | Backend did not accept the connection or send more data within `proxy_timeout` |
+
+Chunked request bodies must be in canonical form, without chunk extensions or trailers. The
+framing headers are rewritten in one canonical form for the backend.
+
+**Concurrency.** A proxied exchange never waits inside a worker thread. While the backend or the
+client is not ready, the connection is parked in the idle poller, so a slow backend does not block
+other requests. Each exchange in flight uses two file descriptors.
+
+**Limitations.**
+
+- Proxied paths are not served over HTTP/2; see [HTTP/2](#6-http2).
+- WebSocket upgrades are not proxied. The `Upgrade` header is removed and the backend sees a plain
+  `GET`.
+- Backend connections are not reused: each request opens a new TCP connection.
+- Backends over HTTPS, IPv6 or Unix sockets are not supported.
+- There is no load balancing or health checking: each prefix has one backend.
+- An HTTP/1.0 client's request is forwarded as HTTP/1.0. If the backend answers it with a chunked
+  body anyway, the client gets `502`.
+- If a client disconnects while the backend is still working, Carbon notices only when the backend
+  answers or `proxy_timeout` expires.
 
 ---
 
@@ -565,7 +664,9 @@ HTTP/2 requests go through the same `sanitize_url()`, `open_static_file()`, `get
   `x-content-type-options`, `x-frame-options`, `referrer-policy`, `strict-transport-security` and
   `server: Carbon/2.0`; `Content-Security-Policy` and `Permissions-Policy` are not sent;
 - error responses have no body;
-- a `:path` longer than 2047 bytes is truncated.
+- a `:path` longer than 2047 bytes is truncated;
+- a request whose `:path` matches a `proxy_pass` prefix is not proxied: the stream is refused with
+  `HTTP_1_1_REQUIRED` so that the client retries over HTTP/1.1.
 
 ### Testing
 
@@ -764,9 +865,17 @@ with SSE4.2 and POPCNT (roughly 2009 onwards). For a build tuned to the build ho
 | `MAX_THREADS`      | `max_threads`      | `0`                      |
 | `MAX_CONNECTIONS`  | `max_connections`  | `1024`                   |
 | `LOG_MODE`         | `log_mode`         | `classic`                |
+| `PROXY_PASS`       | `proxy_pass`       | empty (no routes)        |
+| `PROXY_TIMEOUT`    | `proxy_timeout`    | `60`                     |
+| `PROXY_MAX_BODY`   | `proxy_max_body`   | `10485760`               |
 | `SSL_CERT_PATH`    | `ssl_cert_path`    | `/app/ssl/cert/cert.pem` |
 | `SSL_KEY_PATH`     | `ssl_key_path`     | `/app/ssl/key/key.key`   |
 | `KEEP_CONFIG`      | –                  | `false`                  |
+
+`PROXY_PASS` holds one or more routes separated by `;`, each written as `<prefix> <url>`. Every
+route becomes one `proxy_pass` line, for example
+`PROXY_PASS="/api/ http://backend:3000/;/auth http://auth:4000"`. Nothing is written when the
+variable is empty. The backend host name must resolve inside the container at startup.
 
 `www_path` and `log_file` are always `/app/www` and `/app/log/server.log` in the generated file.
 To change them, mount your own configuration and set `KEEP_CONFIG=true`.

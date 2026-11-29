@@ -18,4 +18,7 @@ void init_config(ServerConfig* config)
     config->max_connections = 1024;
     strcpy(config->ssl_cert_path, "ssl/cert/cert.pem");
     strcpy(config->ssl_key_path, "ssl/key/key.key");
+    config->proxy_route_count = 0;
+    config->proxy_timeout = 60;
+    config->proxy_max_body = 10L * 1024 * 1024;
 }

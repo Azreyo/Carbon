@@ -1,5 +1,6 @@
 #include <openssl/err.h>
 
+#include "proxy.h"
 #include "http2.h"
 #include "http_common.h"
 #include "idle.h"
@@ -277,7 +278,14 @@ static int on_frame_recv_callback(nghttp2_session* session,
             http2_stream_data_t* stream_data =
                 (http2_stream_data_t*)nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
 
-            if (stream_data && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
+            // Proxying is HTTP/1.1 only: this error makes the client repeat
+            // the request on an HTTP/1.1 connection (RFC 9113, section 7).
+            if (stream_data && proxy_match(stream_data->request_path) >= 0)
+            {
+                nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id,
+                                          NGHTTP2_HTTP_1_1_REQUIRED);
+            }
+            else if (stream_data && (frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
             {
                 serve_request(h2_session, stream_data);
             }

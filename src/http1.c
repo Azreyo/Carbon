@@ -17,6 +17,7 @@
 #include "http_common.h"
 #include "idle.h"
 #include "websocket.h"
+#include "proxy.h"
 #include "performance.h"
 #include "logging.h"
 
@@ -823,7 +824,29 @@ static bool http1_run(conn_t* c, int requests, http1_state_t** hsp)
         bool keep_alive = req.keep_alive && requests < MAX_KEEP_ALIVE_REQUESTS;
         int status;
 
-        if (config.enable_websocket && req.upgrade_websocket)
+        int route = proxy_match(req.target);
+
+        if (route >= 0 && !c->ssl && config.use_https)
+        {
+            // A request body may follow that is not read here, so close
+            status = queue_https_redirect(hs, &req, false);
+        }
+        else if (route >= 0 && !check_rate_limit(c->client_ip))
+        {
+            status = queue_status(hs, 429, false, req.method[0] == 'H', "Retry-After: 60\r\n");
+        }
+        else if (route >= 0)
+        {
+            // The proxy writes the access line itself once the exchange is over
+            proxy_result_t result = proxy_start(c, route, raw, raw_len, keep_alive, requests, hs->data,
+                                                &hs->len, MAX_REQUEST_SIZE);
+            if (result == PROXY_KEEP_ALIVE)
+                continue;
+            if (result == PROXY_PARKED && hs->on_heap)
+                free(hs);
+            return result == PROXY_PARKED;
+        }
+        else if (config.enable_websocket && req.upgrade_websocket)
         {
             // An upgrade is a request like any other: it has to come over TLS
             // when HTTPS is on, fit the rate limit and come from this site.
@@ -886,6 +909,24 @@ static bool http1_run(conn_t* c, int requests, http1_state_t** hsp)
 
         LOG_INFO(LOG_CAT_HTTP, "%s \"%s %s\" %d", c->client_ip_str, req.method, req.target, status);
     }
+}
+
+void* http1_state_from_pending(const char* data, size_t len, bool* failed)
+{
+    *failed = false;
+    if (len == 0)
+        return NULL;
+    http1_state_t* hs = len <= MAX_REQUEST_SIZE ? malloc(sizeof(*hs)) : NULL;
+    if (!hs)
+    {
+        *failed = true;
+        return NULL;
+    }
+    state_init(hs);
+    hs->on_heap = true;
+    memcpy(hs->data, data, len);
+    hs->len = len;
+    return hs;
 }
 
 bool handle_http1(conn_t* c, int requests_done, void* state)

@@ -33,6 +33,8 @@ int idle_linger_ms(void);
 //   TASK_TLS_HANDSHAKE  closed after TLS_HANDSHAKE_TIMEOUT_SEC
 //   TASK_WEBSOCKET      resumed with timed_out set after WS_PING_INTERVAL_SEC
 //   TASK_HTTP2          resumed with timed_out set after HTTP2_IDLE_TIMEOUT_SEC
+//   TASK_PROXY          resumed with timed_out set after proxy_timeout
+//   TASK_PROXY_CLIENT   resumed with timed_out set after SEND_TIMEOUT_SEC
 // requests is the number of HTTP/1.1 requests already served. state is the
 // protocol state handed back on resume; state_free releases it if the
 // connection is dropped while parked.
@@ -42,6 +44,12 @@ int idle_linger_ms(void);
 // cannot be parked (limit reached or shutting down).
 bool idle_park(const conn_t* c, task_kind_t kind, int events, int requests, void* state,
                void (*state_free)(void*));
+
+// Same, but waits on watch_fd instead of the client socket. The proxy uses it
+// to wait for a backend socket, which stays owned by state: the poller only
+// watches it and never closes it.
+bool idle_park_fd(const conn_t* c, int watch_fd, task_kind_t kind, int events, int requests, void* state,
+                  void (*state_free)(void*));
 
 // Stops the poller and closes every parked connection. Call after the worker
 // pool has stopped.

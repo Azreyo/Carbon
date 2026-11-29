@@ -26,6 +26,7 @@
 typedef struct idle_conn_t
 {
     connection_task_t task; // What to enqueue when the connection is resumed
+    int watch_fd;           // Descriptor registered with epoll (the client socket unless proxying)
     time_t deadline;        // CLOCK_MONOTONIC seconds
     struct idle_conn_t* prev;
     struct idle_conn_t* next;
@@ -53,7 +54,10 @@ static int idle_timeout_sec(task_kind_t kind)
     case TASK_TLS_HANDSHAKE:
         return TLS_HANDSHAKE_TIMEOUT_SEC;
     case TASK_HTTP1_SEND:
+    case TASK_PROXY_CLIENT:
         return SEND_TIMEOUT_SEC;
+    case TASK_PROXY:
+        return config.proxy_timeout;
     default:
         return KEEP_ALIVE_TIMEOUT_SEC;
     }
@@ -141,6 +145,13 @@ static void resume_entry(idle_conn_t* e, bool timed_out)
 
 static void handle_event(idle_conn_t* e, uint32_t events)
 {
+    // Whatever happened to a backend socket, the worker has to see it: a
+    // refused connection or an early close still owes the client an answer.
+    if (e->task.kind == TASK_PROXY)
+    {
+        resume_entry(e, false);
+        return;
+    }
     if ((events & (EPOLLERR | EPOLLHUP)) || !(events & (EPOLLIN | EPOLLOUT)))
     {
         discard_entry(e);
@@ -171,7 +182,7 @@ static idle_conn_t* pop_expired(time_t now)
         {
             e = idle_head[kind];
             unlink_entry(e);
-            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->task.socket_fd, NULL);
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->watch_fd, NULL);
         }
     }
     pthread_mutex_unlock(&idle_mutex);
@@ -199,18 +210,20 @@ static void* idle_poller(void* arg)
             idle_conn_t* e = events[i].data.ptr;
             pthread_mutex_lock(&idle_mutex);
             unlink_entry(e);
-            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->task.socket_fd, NULL);
+            epoll_ctl(epoll_fd, EPOLL_CTL_DEL, e->watch_fd, NULL);
             pthread_mutex_unlock(&idle_mutex);
             handle_event(e, events[i].events);
         }
 
-        // WebSocket and HTTP/2 connections go back to a worker, which sends a
-        // ping or GOAWAY. Everything else that ran out of time is closed.
+        // WebSocket, HTTP/2 and proxied connections go back to a worker, which
+        // sends a ping, GOAWAY or 504. Everything else that ran out of time is
+        // closed.
         time_t now = monotonic_seconds();
         idle_conn_t* e;
         while ((e = pop_expired(now)) != NULL)
         {
-            if (e->task.kind == TASK_WEBSOCKET || e->task.kind == TASK_HTTP2)
+            if (e->task.kind == TASK_WEBSOCKET || e->task.kind == TASK_HTTP2 || e->task.kind == TASK_PROXY ||
+                e->task.kind == TASK_PROXY_CLIENT)
                 resume_entry(e, true);
             else
                 discard_entry(e);
@@ -256,6 +269,12 @@ int idle_linger_ms(void)
 bool idle_park(const conn_t* c, task_kind_t kind, int events, int requests, void* state,
                void (*state_free)(void*))
 {
+    return idle_park_fd(c, c->fd, kind, events, requests, state, state_free);
+}
+
+bool idle_park_fd(const conn_t* c, int watch_fd, task_kind_t kind, int events, int requests, void* state,
+                  void (*state_free)(void*))
+{
     if (!poller_started || !server_running)
         return false;
 
@@ -270,7 +289,13 @@ bool idle_park(const conn_t* c, task_kind_t kind, int events, int requests, void
     e->task.requests = requests;
     e->task.state = state;
     e->task.state_free = state_free;
+    e->watch_fd = watch_fd;
     e->deadline = monotonic_seconds() + idle_timeout_sec(kind);
+    // The clock is in whole seconds, so a deadline can come up to a second
+    // early. A backend must get all of proxy_timeout before the client is
+    // told 504.
+    if (kind == TASK_PROXY)
+        e->deadline++;
 
     // A connection that only waits to write must not wake up for input it
     // is not going to read yet, or it would bounce between poller and worker.
@@ -283,7 +308,7 @@ bool idle_park(const conn_t* c, task_kind_t kind, int events, int requests, void
     // The entry is registered under the lock: once epoll knows it, the poller
     // may resume or expire it at any moment and must find it in the list.
     pthread_mutex_lock(&idle_mutex);
-    if (idle_count >= idle_limit || epoll_ctl(epoll_fd, EPOLL_CTL_ADD, c->fd, &ev) != 0)
+    if (idle_count >= idle_limit || epoll_ctl(epoll_fd, EPOLL_CTL_ADD, watch_fd, &ev) != 0)
     {
         pthread_mutex_unlock(&idle_mutex);
         free(e);

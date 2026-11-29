@@ -6,6 +6,7 @@ Usage: tests/smoke_test.py [host] [port]
 The server must already be running and serving the repo's www/ directory.
 Each check prints PASS/FAIL; the exit status is non-zero if any check failed.
 """
+import json
 import socket
 import ssl
 import sys
@@ -397,6 +398,410 @@ if status_of(head) == 200:
         s.recv(1024)
         s.close()
     time.sleep(0.5)
+
+# --- reverse proxy (needs tests/proxy_backend.py behind /proxy/ and nothing behind /dead/) ---
+class ProxyConn:
+    """Raw HTTP/1.1 client connection that can read several responses in turn."""
+
+    def __init__(self, timeout=5.0):
+        self.s = socket.create_connection((HOST, PORT), timeout=timeout)
+        self.buf = bytearray()
+
+    def close(self):
+        self.s.close()
+
+    def send(self, data):
+        self.s.sendall(data)
+
+    def _more(self):
+        chunk = self.s.recv(1 << 16)
+        if not chunk:
+            raise EOFError("connection closed")
+        self.buf += chunk
+
+    def _line(self):
+        while b"\r\n" not in self.buf:
+            self._more()
+        i = self.buf.index(b"\r\n")
+        line = bytes(self.buf[:i])
+        del self.buf[:i + 2]
+        return line
+
+    def _exact(self, n):
+        while len(self.buf) < n:
+            self._more()
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def response(self, method="GET"):
+        """Returns (status, headers dict with lower-case names, body, closed_by_peer)."""
+        while b"\r\n\r\n" not in self.buf:
+            self._more()
+        i = self.buf.index(b"\r\n\r\n")
+        head = bytes(self.buf[:i]).split(b"\r\n")
+        del self.buf[:i + 4]
+        status = int(head[0].split(b" ", 2)[1])
+        headers = {}
+        for line in head[1:]:
+            k, _, v = line.partition(b":")
+            headers[k.strip().lower().decode()] = v.strip().decode(errors="replace")
+        closed = False
+        if method == "HEAD" or status in (204, 304) or 100 <= status < 200:
+            body = b""
+        elif headers.get("transfer-encoding", "").lower() == "chunked":
+            body = b""
+            while True:
+                size = int(self._line().split(b";", 1)[0], 16)
+                if size == 0:
+                    while self._line():  # trailers
+                        pass
+                    break
+                body += self._exact(size)
+                if self._exact(2) != b"\r\n":
+                    raise ValueError("bad chunk terminator")
+        elif "content-length" in headers:
+            body = self._exact(int(headers["content-length"]))
+        else:
+            while True:
+                try:
+                    self._more()
+                except EOFError:
+                    break
+            body = bytes(self.buf)
+            self.buf.clear()
+            closed = True
+        return status, headers, body, closed
+
+    def at_eof(self, wait=TIMEOUT):
+        """True if the peer closes the connection within `wait` seconds."""
+        self.s.settimeout(wait)
+        try:
+            return self.s.recv(1) == b""
+        except socket.timeout:
+            return False
+        except ConnectionError:
+            return True
+
+
+def preq(method, path, headers=(), body=b"", close=False, host="example.test"):
+    lines = [f"{method} {path} HTTP/1.1", f"Host: {host}"] + list(headers)
+    if close:
+        lines.append("Connection: close")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+def pone(raw, method="GET", timeout=5.0):
+    c = ProxyConn(timeout)
+    try:
+        c.send(raw)
+        return c.response(method)
+    finally:
+        c.close()
+
+
+def proxy_check(name):
+    """Run the decorated function now; it returns (condition, detail)."""
+    def deco(fn):
+        try:
+            cond, detail = fn()
+        except (EOFError, OSError, ValueError, KeyError, IndexError) as e:
+            cond, detail = False, f"{type(e).__name__}: {e}"
+        check(name, cond, detail)
+        return fn
+    return deco
+
+
+try:
+    head, body = get("/proxy/ping")
+    proxy_present = b"x-test-backend: 1" in head.lower()
+except (socket.timeout, OSError):
+    proxy_present = False
+
+if not proxy_present:
+    print("[SKIP] reverse-proxy checks (no test backend behind /proxy/)")
+else:
+    PX_CHUNKED = b"alpha-" + b"bravo-" * 50 + b"charlie-" + b"delta"
+    PX_CLOSE = b"close-delimited body " * 20
+    PX_LARGE = 5 * 1024 * 1024
+
+    @proxy_check("proxy: GET /proxy/ping reaches the backend")
+    def _():
+        st, h, b, _c = pone(preq("GET", "/proxy/ping", close=True))
+        return st == 200 and b == b"pong" and h.get("x-test-backend") == "1", f"{st} {b[:40]!r}"
+
+    @proxy_check("proxy: prefix is replaced and the query string kept")
+    def _():
+        st, h, b, _c = pone(preq("GET", "/proxy/echo?x=1&y=a%20b", close=True))
+        d = json.loads(b)
+        return st == 200 and d["path"] == "/echo?x=1&y=a%20b" and d["method"] == "GET", f"{st} {d}"
+
+    @proxy_check("proxy: forwarded headers are rewritten, hop-by-hop headers removed")
+    def _():
+        raw = preq("GET", "/proxy/echo", close=False, headers=[
+            "X-Forwarded-For: 6.6.6.6", "X-Forwarded-Proto: spoofed", "X-Forwarded-Host: evil.test",
+            "Connection: X-Foo, close", "X-Foo: bar", "X-Custom: keepme", "Keep-Alive: timeout=5",
+            "Proxy-Connection: keep-alive", "TE: trailers", "Upgrade: foo", "Trailer: X-Bar",
+            "Proxy-Authorization: Basic eDp5"])
+        c = ProxyConn()
+        try:
+            c.send(raw)
+            st, _h, b, _c = c.response()
+            my_ip = c.s.getsockname()[0]
+        finally:
+            c.close()
+        h = json.loads(b)["headers"]
+        problems = []
+        if h.get("x-forwarded-for") != my_ip:
+            problems.append(f"x-forwarded-for={h.get('x-forwarded-for')!r}")
+        if h.get("x-forwarded-proto") != "http":
+            problems.append(f"x-forwarded-proto={h.get('x-forwarded-proto')!r}")
+        if h.get("x-forwarded-host") != "example.test":
+            problems.append(f"x-forwarded-host={h.get('x-forwarded-host')!r}")
+        if h.get("host") != "example.test":
+            problems.append(f"host={h.get('host')!r}")
+        if h.get("connection", "").lower() != "close":
+            problems.append(f"connection={h.get('connection')!r}")
+        if h.get("x-custom") != "keepme":
+            problems.append("x-custom lost")
+        for name in ("x-foo", "keep-alive", "proxy-connection", "te", "upgrade", "trailer",
+                     "proxy-authorization"):
+            if name in h:
+                problems.append(f"{name} forwarded")
+        return st == 200 and not problems, "; ".join(problems) or st
+
+    @proxy_check("proxy: POST with Content-Length body is forwarded")
+    def _():
+        payload = b"hello world"
+        st, _h, b, _c = pone(preq("POST", "/proxy/echo", close=True, body=payload,
+                                  headers=[f"Content-Length: {len(payload)}"]))
+        d = json.loads(b)
+        return (st == 200 and d["method"] == "POST" and d["body"] == "hello world"
+                and d["headers"].get("content-length") == "11"), f"{st} {d}"
+
+    @proxy_check("proxy: POST with chunked body is forwarded chunked")
+    def _():
+        st, _h, b, _c = pone(preq("POST", "/proxy/echo", close=True, headers=["Transfer-Encoding: chunked"],
+                                  body=b"3\r\nhel\r\n2\r\nlo\r\n6\r\n world\r\n0\r\n\r\n"))
+        d = json.loads(b)
+        return (st == 200 and d["body"] == "hello world"
+                and d["headers"].get("transfer-encoding", "").lower() == "chunked"), f"{st} {d}"
+
+    @proxy_check("proxy: binary POST body survives intact")
+    def _():
+        payload = bytes(range(256)) * 100
+        st, _h, b, _c = pone(preq("POST", "/proxy/echo", close=True, body=payload,
+                                  headers=[f"Content-Length: {len(payload)}"]))
+        return st == 200 and json.loads(b)["body"].encode("latin-1") == payload, st
+
+    for meth in ("PUT", "DELETE", "PATCH", "OPTIONS"):
+        @proxy_check(f"proxy: {meth} is forwarded")
+        def _(meth=meth):
+            payload = b"" if meth in ("DELETE", "OPTIONS") else b"data-" + meth.encode()
+            hdrs = [f"Content-Length: {len(payload)}"] if payload else []
+            st, _h, b, _c = pone(preq(meth, "/proxy/echo?m=1", close=True, body=payload, headers=hdrs))
+            d = json.loads(b)
+            return (st == 200 and d["method"] == meth and d["body"] == payload.decode()), f"{st} {d}"
+
+    @proxy_check("proxy: POST on a static path is still 405")
+    def _():
+        st, h, _b, _c = pone(preq("POST", "/index.html", close=True, body=b"abc",
+                                  headers=["Content-Length: 3"]))
+        return st == 405, st
+
+    @proxy_check("proxy: chunked response is relayed intact")
+    def _():
+        st, h, b, _c = pone(preq("GET", "/proxy/chunked", close=True))
+        return st == 200 and b == PX_CHUNKED and h.get("x-test-backend") == "1", f"{st} {len(b)} bytes"
+
+    @proxy_check("proxy: close-delimited response is relayed and the client connection closed")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("GET", "/proxy/close"))  # keep-alive requested
+            st, _h, b, closed = c.response()
+        finally:
+            c.close()
+        return st == 200 and b == PX_CLOSE, f"{st} {len(b)} bytes"
+
+    @proxy_check("proxy: client connection is closed after a close-delimited response")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("GET", "/proxy/close"))
+            st, _h, b, closed = c.response()
+            # response() read to EOF, so the server did close; a second request must fail
+            try:
+                c.send(preq("GET", "/proxy/ping"))
+                c.s.settimeout(TIMEOUT)
+                more = c.s.recv(1)
+            except OSError:
+                more = b""
+        finally:
+            c.close()
+        return closed and more == b"", f"closed={closed} more={more!r}"
+
+    @proxy_check("proxy: 5 MB Content-Length response arrives complete and correct")
+    def _():
+        st, h, b, _c = pone(preq("GET", "/proxy/large", close=True), timeout=30)
+        expected = (bytes(range(251)) * (PX_LARGE // 251 + 1))[:PX_LARGE]
+        return (st == 200 and h.get("content-length") == str(PX_LARGE) and b == expected), \
+            f"{st} {len(b)} bytes"
+
+    @proxy_check("proxy: HEAD has no body and does not poison the connection")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("HEAD", "/proxy/ping") + preq("HEAD", "/proxy/chunked") + preq("GET", "/proxy/ping"))
+            r1 = c.response("HEAD")
+            r2 = c.response("HEAD")
+            r3 = c.response()
+        finally:
+            c.close()
+        return (r1[0] == 200 and r1[2] == b"" and r2[0] == 200 and r2[2] == b""
+                and r3[0] == 200 and r3[2] == b"pong"), f"{r1[0]} {r2[0]} {r3[0]} {r3[2]!r}"
+
+    for code in (204, 304):
+        @proxy_check(f"proxy: backend {code} has no body and keep-alive continues")
+        def _(code=code):
+            c = ProxyConn()
+            try:
+                c.send(preq("GET", f"/proxy/status/{code}") + preq("GET", "/proxy/ping"))
+                r1 = c.response()
+                r2 = c.response()
+            finally:
+                c.close()
+            return r1[0] == code and r1[2] == b"" and r2[0] == 200 and r2[2] == b"pong", f"{r1[0]} {r2[0]}"
+
+    @proxy_check("proxy: 302 is passed through with its Location unchanged")
+    def _():
+        st, h, _b, _c = pone(preq("GET", "/proxy/redirect", close=True))
+        return st == 302 and h.get("location") == "/proxy/ping", f"{st} {h.get('location')}"
+
+    for code in (404, 500):
+        @proxy_check(f"proxy: backend {code} is passed through")
+        def _(code=code):
+            st, h, b, _c = pone(preq("GET", f"/proxy/status/{code}", close=True))
+            return st == code and b == b"status %d" % code and h.get("x-test-backend") == "1", f"{st} {b[:40]!r}"
+
+    @proxy_check("proxy: two proxied requests on one keep-alive connection")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("GET", "/proxy/ping"))
+            r1 = c.response()
+            c.send(preq("GET", "/proxy/echo?second=1"))
+            r2 = c.response()
+        finally:
+            c.close()
+        return (r1[0] == 200 and r1[2] == b"pong" and r2[0] == 200
+                and json.loads(r2[2])["path"] == "/echo?second=1"), f"{r1[0]} {r2[0]}"
+
+    @proxy_check("proxy: keep-alive continues after a chunked proxied response")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("GET", "/proxy/chunked"))
+            r1 = c.response()
+            c.send(preq("GET", "/proxy/ping"))
+            r2 = c.response()
+        finally:
+            c.close()
+        return r1[2] == PX_CHUNKED and r2[0] == 200 and r2[2] == b"pong", f"{r1[0]} {r2[0]}"
+
+    @proxy_check("proxy: proxied request followed by a pipelined static request")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("GET", "/proxy/ping") + preq("GET", "/index.html", close=True))
+            r1 = c.response()
+            r2 = c.response()
+        finally:
+            c.close()
+        return (r1[0] == 200 and r1[2] == b"pong" and r2[0] == 200
+                and b"<html" in r2[2].lower()), f"{r1[0]} {r2[0]}"
+
+    @proxy_check("proxy: static request followed by a pipelined proxied request")
+    def _():
+        c = ProxyConn()
+        try:
+            c.send(preq("GET", "/index.html") + preq("GET", "/proxy/ping", close=True))
+            r1 = c.response()
+            r2 = c.response()
+        finally:
+            c.close()
+        return r1[0] == 200 and r2[0] == 200 and r2[2] == b"pong", f"{r1[0]} {r2[0]}"
+
+    @proxy_check("proxy: unreachable backend returns 502")
+    def _():
+        st, _h, _b, _c = pone(preq("GET", "/dead/ping", close=True))
+        return st == 502, st
+
+    @proxy_check("proxy: silent backend returns 504 after about proxy_timeout (2 s), not 5")
+    def _():
+        t0 = time.time()
+        st, _h, _b, _c = pone(preq("GET", "/proxy/slow", close=True), timeout=10)
+        dt = time.time() - t0
+        return st == 504 and 1.5 <= dt <= 4.5, f"status {st} after {dt:.1f}s"
+
+    @proxy_check("proxy: Content-Length body over proxy_max_body returns 413")
+    def _():
+        payload = b"x" * 70000  # limit is 65536 in run_tests.sh
+        c = ProxyConn(10)
+        try:
+            c.send(preq("POST", "/proxy/echo", body=payload, headers=[f"Content-Length: {len(payload)}"]))
+            st = c.response()[0]
+        finally:
+            c.close()
+        return st == 413, st
+
+    @proxy_check("proxy: chunked body over proxy_max_body returns 413")
+    def _():
+        chunk = b"y" * 10000
+        body = b"".join(b"%x\r\n" % len(chunk) + chunk + b"\r\n" for _ in range(7)) + b"0\r\n\r\n"
+        c = ProxyConn(10)
+        try:
+            c.send(preq("POST", "/proxy/echo", body=body, headers=["Transfer-Encoding: chunked"]))
+            st = c.response()[0]
+        finally:
+            c.close()
+        return st == 413, st
+
+    @proxy_check("proxy: body just under proxy_max_body is accepted")
+    def _():
+        payload = b"z" * 60000
+        st, _h, b, _c = pone(preq("POST", "/proxy/echo", close=True, body=payload,
+                                  headers=[f"Content-Length: {len(payload)}"]), timeout=10)
+        return st == 200 and len(json.loads(b)["body"]) == len(payload), st
+
+    @proxy_check("proxy: Content-Length plus Transfer-Encoding returns 400")
+    def _():
+        st = pone(preq("POST", "/proxy/echo", close=True, body=b"5\r\nhello\r\n0\r\n\r\n",
+                       headers=["Content-Length: 15", "Transfer-Encoding: chunked"]))[0]
+        return st == 400, st
+
+    @proxy_check("proxy: two different Content-Length headers return 400")
+    def _():
+        st = pone(preq("POST", "/proxy/echo", close=True, body=b"hello",
+                       headers=["Content-Length: 5", "Content-Length: 4"]))[0]
+        return st == 400, st
+
+    @proxy_check("proxy: Transfer-Encoding other than chunked returns 400")
+    def _():
+        st = pone(preq("POST", "/proxy/echo", close=True, body=b"5\r\nhello\r\n0\r\n\r\n",
+                       headers=["Transfer-Encoding: gzip, chunked"]))[0]
+        return st == 400, st
+
+    for bad in ("/proxy/../x", "/proxy/%2e%2e/x", "/proxy/a/%2E%2e/x", "/proxy/a/../../x"):
+        @proxy_check(f"proxy: '..' segment in {bad} returns 400")
+        def _(bad=bad):
+            st, _h, b, _c = pone(preq("GET", bad, close=True))
+            return st == 400 and "x-test-backend" not in _h, st
+
+    @proxy_check("proxy: server still serves static files after the proxy checks")
+    def _():
+        st, _h, b, _c = pone(preq("GET", "/index.html", close=True))
+        return st == 200 and b"<html" in b.lower(), st
 
 # Server must still be alive after all that
 try:

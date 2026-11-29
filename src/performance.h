@@ -21,6 +21,8 @@ typedef enum
     TASK_HTTP2,     // HTTP/2 connection coming back from the idle poller
     TASK_TLS_HANDSHAKE, // TLS handshake waiting for the peer's next message
     TASK_HTTP1_SEND,    // HTTP/1.1 response waiting for the peer to read
+    TASK_PROXY,         // Proxied request waiting for its backend
+    TASK_PROXY_CLIENT,  // Proxied request waiting for the client
     TASK_KINDS
 } task_kind_t;
 

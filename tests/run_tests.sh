@@ -13,8 +13,11 @@ WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PORT="${CARBON_TEST_PORT:-18080}"
+BACKEND_PORT="${CARBON_TEST_BACKEND_PORT:-18081}"
 RUN_DIR="$(mktemp -d)"
-trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; rm -rf "$RUN_DIR"' EXIT
+SERVER_PID=""
+BACKEND_PID=""
+trap 'for p in "$SERVER_PID" "$BACKEND_PID"; do if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; wait "$p" 2>/dev/null || true; fi; done; rm -rf "$RUN_DIR"' EXIT
 
 mkdir -p "$RUN_DIR/log" "$RUN_DIR/www/subdir"
 cp "$ROOT"/www/* "$RUN_DIR/www/"
@@ -38,9 +41,21 @@ max_connections = 1024
 log_file = log/server.log
 log_mode = classic
 www_path = www
+proxy_pass = /proxy/ http://127.0.0.1:$BACKEND_PORT/
+proxy_pass = /dead/ http://127.0.0.1:$((BACKEND_PORT + 1))/
+proxy_timeout = 2
+proxy_max_body = 65536
 EOF
 
 cd "$RUN_DIR"
+# Backend for the reverse-proxy checks (BACKEND_PORT + 1 stays unused: the 502 test)
+python3 "$ROOT/tests/proxy_backend.py" "$BACKEND_PORT" > backend.out 2>&1 &
+BACKEND_PID=$!
+for _ in $(seq 1 50); do
+    if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $BACKEND_PORT), timeout=1).close()" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+
 # shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
 $WRAPPER "$ROOT/server" server.conf > server.out 2>&1 &
 SERVER_PID=$!

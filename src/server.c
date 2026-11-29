@@ -22,6 +22,7 @@
 #include "http1.h"
 #include "http2.h"
 #include "websocket.h"
+#include "proxy.h"
 #include "http_common.h"
 #include "idle.h"
 #include "performance.h"
@@ -176,6 +177,10 @@ static void* worker_thread(void* arg)
             break;
         case TASK_HTTP2:
             parked = http2_resume(&c, t.state, t.timed_out);
+            break;
+        case TASK_PROXY:
+        case TASK_PROXY_CLIENT:
+            parked = proxy_resume(&c, t.state, t.timed_out);
             break;
         default:
             parked = handle_connection(&c, is_https);
@@ -407,6 +412,9 @@ int main(int argc, char** argv)
 
     LOG_INFO(LOG_CAT_GENERAL, "Serving files from %s", resolve_web_root());
     LOG_INFO(LOG_CAT_GENERAL, "Dynamic rate limit set to %d requests per IP per minute", rate_limit_init());
+
+    if (proxy_init() != 0)
+        return EXIT_FAILURE;
 
     init_mmap_cache();
 

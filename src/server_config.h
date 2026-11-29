@@ -12,6 +12,17 @@ typedef enum
     LOG_MODE_ADVANCED = 3
 } LogMode;
 
+#define PROXY_MAX_ROUTES 16
+
+// One proxy_pass line: requests under prefix go to http://host:port
+typedef struct
+{
+    char prefix[128];
+    char host[128];
+    int port;
+    char path[128]; // Replaces the prefix in the forwarded target; empty = forward unchanged
+} proxy_route_t;
+
 typedef struct
 {
     int port;
@@ -29,6 +40,10 @@ typedef struct
     int max_connections;
     char ssl_cert_path[256];
     char ssl_key_path[256];
+    proxy_route_t proxy_routes[PROXY_MAX_ROUTES];
+    int proxy_route_count;
+    int proxy_timeout;   // Seconds the backend may take to connect or to send more
+    long proxy_max_body; // Largest request body (bytes) forwarded to a backend
 } ServerConfig;
 
 // The one configuration instance (defined in server.c)
