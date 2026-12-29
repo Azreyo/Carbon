@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -21,18 +22,18 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
-use tokio::time::{Sleep, timeout};
+use tokio::time::{Instant, Sleep, timeout};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{self, Utf8Bytes};
 
-use crate::http::{Body, Conn, Kernel, RequestInfo, empty, status_response};
+use crate::http::{Body, Conn, Kernel, RequestInfo, empty, has_body, status_response};
 use crate::logging::Category;
-use crate::mods::buffers::Held;
+use crate::mods::buffers::{Buffers, Held, NoRoom};
 use crate::mods::host::{WsOpen, WsSession};
-use crate::{log_debug, log_info};
+use crate::{log_debug, log_info, log_warn};
 
 /// Largest frame payload accepted from a client.
 const MAX_FRAME_PAYLOAD: usize = 1024 * 1024;
@@ -58,42 +59,65 @@ const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_NO_STATUS: u16 = 1005;
 const CLOSE_INVALID_DATA: u16 = 1007;
+const CLOSE_POLICY: u16 = 1008;
 const CLOSE_TOO_BIG: u16 = 1009;
+const CLOSE_TRY_LATER: u16 = 1013;
+
+/// A message has this long from its first byte to its last.
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// This much of an unfinished message is free; more is paid from the mod's
+/// buffer budget, in steps.
+const UNFINISHED_FREE: usize = READ_BUFFER_SIZE;
+const UNFINISHED_STEP: usize = 64 * 1024;
+/// A ping or pong from a client: two bytes of header and the mask.
+const CONTROL_FRAME_HEAD: usize = 6;
 
 /// Whether the request asks for a WebSocket upgrade.
 pub fn is_upgrade(headers: &HeaderMap) -> bool {
-    let has = |name, token: &str, exact: bool| {
+    // Both headers are lists: "Connection: keep-alive, Upgrade"
+    let has = |name, token: &str| {
         headers.get_all(name).iter().any(|value| {
             value.to_str().is_ok_and(|value| {
-                let value = value.to_ascii_lowercase();
-                if exact {
-                    value.trim() == token
-                } else {
-                    value.contains(token)
-                }
+                value
+                    .split(',')
+                    .any(|item| item.trim().eq_ignore_ascii_case(token))
             })
         })
     };
-    has(header::CONNECTION, "upgrade", false) && has(header::UPGRADE, "websocket", true)
+    has(header::CONNECTION, "upgrade") && has(header::UPGRADE, "websocket")
 }
 
 /// A browser sends Origin with a WebSocket upgrade. Only pages served from
 /// this host may connect; clients that send no Origin (scripts, command line
 /// tools) are not browsers and are let through.
-pub fn origin_allowed(headers: &HeaderMap) -> bool {
-    let text = |name| {
-        headers
-            .get(name)
-            .and_then(|v: &header::HeaderValue| v.to_str().ok())
-    };
-    let Some(origin) = text(header::ORIGIN).filter(|origin| !origin.is_empty()) else {
+///
+/// On a TLS connection the page must have come over HTTPS too: a page an
+/// attacker on the network served as `http://this-host` is not this site. On
+/// a plain connection both schemes pass, because a proxy in front may be the
+/// one that speaks TLS.
+pub fn origin_allowed(headers: &HeaderMap, tls: bool) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
         return true;
     };
-    // "null" and other opaque origins have no host
-    let Some((_, origin_host)) = origin.split_once("://") else {
+    // An Origin that cannot be read, or two of them, is not a reason to trust
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = origin.to_str() else {
         return false;
     };
-    text(header::HOST)
+    // "null" and other opaque origins have no host
+    let Some((scheme, origin_host)) = origin.split_once("://") else {
+        return false;
+    };
+    let https = scheme.eq_ignore_ascii_case("https");
+    if !(https || !tls && scheme.eq_ignore_ascii_case("http")) {
+        return false;
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
         .is_some_and(|host| !host.is_empty() && host.eq_ignore_ascii_case(origin_host))
 }
 
@@ -122,7 +146,11 @@ pub async fn upgrade(
     request: Request<Incoming>,
     module: usize,
 ) -> Response<Body> {
-    let Some(accept) = handshake(request.method(), request.version(), request.headers()) else {
+    // An upgrade request has no body: what followed the headers would be
+    // read as frames
+    let accept = handshake(request.method(), request.version(), request.headers())
+        .filter(|_| !has_body(request.headers()));
+    let Some(accept) = accept else {
         let req = RequestInfo::of(&request, false);
         return status_response(StatusCode::BAD_REQUEST, &req, false, None);
     };
@@ -142,21 +170,26 @@ pub async fn upgrade(
     // The session keeps the connection's permit until it ends
     let conn = Arc::clone(conn);
     let stopping = kernel.stopping.clone();
+    let kernel = Arc::clone(kernel);
     tokio::spawn(async move {
         // Resolves once the 101 response has been written
         let io = match timeout(SEND_TIMEOUT, upgraded).await {
             Ok(Ok(io)) => TokioIo::new(io),
-            Ok(Err(err)) => {
-                log_debug!(
-                    Category::WebSocket,
-                    "WebSocket upgrade of {} failed: {err}",
-                    conn.ip
-                );
+            failed => {
+                if let Ok(Err(err)) = failed {
+                    log_debug!(
+                        Category::WebSocket,
+                        "WebSocket upgrade of {} failed: {err}",
+                        conn.ip
+                    );
+                }
+                // The mod accepted a connection that never came to be
+                session.closed().await;
                 return;
             }
-            Err(_) => return,
         };
-        let end = self::session(io, App::Mod(session), greeting, stopping).await;
+        let app = App::Mod { session, kernel };
+        let end = self::session(io, app, greeting, stopping).await;
         log_debug!(
             Category::WebSocket,
             "WebSocket connection from {} {end}",
@@ -197,7 +230,10 @@ pub struct Reply {
 /// the messages to send.
 pub enum App {
     /// A mod; the kernel has no WebSocket application of its own.
-    Mod(WsSession),
+    Mod {
+        session: WsSession,
+        kernel: Arc<Kernel>,
+    },
     /// Sends every message back, to test the transport without a mod.
     #[cfg(test)]
     Echo,
@@ -207,7 +243,19 @@ impl App {
     /// `Err` is the code to close the connection with.
     async fn on_message(&mut self, message: Message) -> Result<Reply, u16> {
         match self {
-            App::Mod(session) => session.message(message).await,
+            App::Mod { session, kernel } => {
+                // A message costs the mod what a request costs it, so it
+                // counts as one for the client's rate limit
+                if !kernel.rate_limiter.check(session.client()) {
+                    log_warn!(
+                        Category::Security,
+                        "{} WebSocket messages over the rate limit, connection closed",
+                        session.client()
+                    );
+                    return Err(CLOSE_POLICY);
+                }
+                session.message(message).await
+            }
             #[cfg(test)]
             App::Echo => Ok(Reply {
                 messages: vec![message],
@@ -219,15 +267,24 @@ impl App {
     /// The largest message the application takes, at most `MAX_MESSAGE_SIZE`.
     fn max_message(&self) -> usize {
         match self {
-            App::Mod(session) => session.max_message().min(MAX_MESSAGE_SIZE),
+            App::Mod { session, .. } => session.max_message().min(MAX_MESSAGE_SIZE),
             #[cfg(test)]
             App::Echo => MAX_MESSAGE_SIZE,
         }
     }
 
+    /// Whose buffer budget pays for a message while it arrives.
+    fn budget(&self) -> Option<(Arc<Buffers>, IpAddr)> {
+        match self {
+            App::Mod { session, .. } => Some((session.buffers(), session.client())),
+            #[cfg(test)]
+            App::Echo => None,
+        }
+    }
+
     async fn on_close(&mut self) {
         match self {
-            App::Mod(session) => session.closed().await,
+            App::Mod { session, .. } => session.closed().await,
             #[cfg(test)]
             App::Echo => {}
         }
@@ -282,8 +339,12 @@ where
         // A message the application would refuse is not collected either
         .max_frame_size(Some(app.max_message().min(MAX_FRAME_PAYLOAD)))
         .max_message_size(Some(app.max_message()));
-    let mut ws =
-        WebSocketStream::from_raw_socket(SessionIo::new(io), Role::Server, Some(config)).await;
+    let mut ws = WebSocketStream::from_raw_socket(
+        SessionIo::new(io, app.budget()),
+        Role::Server,
+        Some(config),
+    )
+    .await;
 
     let (end, reason) = tokio::select! {
         biased;
@@ -346,17 +407,32 @@ where
     let mut missed_pings = 0;
     let mut seen = ws.get_ref().received;
     loop {
-        let next = timeout(PING_INTERVAL, ws.next()).await;
+        // A message has to be complete in time, however many pings the peer
+        // sends in between
+        let patience = ws.get_ref().unfinished.patience();
+        if patience == Some(Duration::ZERO) {
+            return (
+                End::Close(CLOSE_POLICY),
+                "message not finished in time".into(),
+            );
+        }
+        let wait = patience.map_or(PING_INTERVAL, |left| left.min(PING_INTERVAL));
+        let next = timeout(wait, ws.next()).await;
         let received = ws.get_ref().received;
         let silent = received == seen;
         seen = received;
 
         let frame = match next {
             Ok(Some(Ok(frame))) => frame,
+            // The mod's buffer budget has no room for more of this message
+            Ok(Some(Err(_))) if ws.get_ref().unfinished.refused => {
+                return plain(End::Close(CLOSE_TRY_LATER));
+            }
             Ok(Some(Err(error))) => {
                 return plain(close_code(&error).map_or(End::Gone, End::Close));
             }
             Ok(None) => return plain(End::Gone),
+            Err(_) if patience.is_some() => continue,
             // No message, but a part of one: the peer is alive
             Err(_) if !silent => {
                 missed_pings = 0;
@@ -386,11 +462,16 @@ where
                 let code = frame.map_or(CLOSE_NO_STATUS, |frame| frame.code.into());
                 return plain(End::PeerClosed(code));
             }
-            // tungstenite answers a ping itself, before it reads on
-            tungstenite::Message::Ping(_)
-            | tungstenite::Message::Pong(_)
-            | tungstenite::Message::Frame(_) => continue,
+            // tungstenite answers a ping itself, before it reads on. A control
+            // frame may come in the middle of a message, which stays unfinished.
+            tungstenite::Message::Ping(payload) | tungstenite::Message::Pong(payload) => {
+                let frame = CONTROL_FRAME_HEAD + payload.len();
+                ws.get_mut().unfinished.took(frame);
+                continue;
+            }
+            tungstenite::Message::Frame(_) => continue,
         };
+        ws.get_mut().unfinished.done();
         let reply = match app.on_message(message).await {
             Ok(reply) => reply,
             Err(code) => return plain(End::Close(code)),
@@ -439,14 +520,95 @@ where
 struct SessionIo<S> {
     inner: S,
     received: u64,
+    unfinished: Unfinished,
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
+/// What has arrived of a message that is not complete yet. It sits in the
+/// transport's buffers, where no limit of the mod sees it: a thousand
+/// connections that each send most of a large message and then stop would
+/// otherwise hold a thousand large buffers. So it is paid from the mod's
+/// buffer budget, like a request body, and has to be complete in time.
+struct Unfinished {
+    budget: Option<(Arc<Buffers>, IpAddr)>,
+    bytes: usize,
+    since: Option<Instant>,
+    held: Option<Held>,
+    /// How much of the budget `held` is.
+    paid: usize,
+    /// The budget had no room: the read failed for this reason.
+    refused: bool,
+}
+
+impl Unfinished {
+    fn new(budget: Option<(Arc<Buffers>, IpAddr)>) -> Self {
+        Unfinished {
+            budget,
+            bytes: 0,
+            since: None,
+            held: None,
+            paid: 0,
+            refused: false,
+        }
+    }
+
+    /// Counts bytes that arrived. `Err`: the budget has no room for them.
+    fn arrived(&mut self, bytes: usize) -> Result<(), NoRoom> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bytes += bytes;
+        self.since.get_or_insert_with(Instant::now);
+        let Some((buffers, client)) = &self.budget else {
+            return Ok(());
+        };
+        // A small message, like most, is gone again before it costs anything
+        let owed = self.bytes.saturating_sub(UNFINISHED_FREE);
+        if owed <= self.paid {
+            return Ok(());
+        }
+        let more = (owed - self.paid).next_multiple_of(UNFINISHED_STEP);
+        let taken = match &mut self.held {
+            Some(held) => held.grow(more),
+            None => buffers.hold(*client, more).map(|held| self.held = held),
+        };
+        if taken.is_err() {
+            self.refused = true;
+            return Err(NoRoom);
+        }
+        self.paid += more;
+        Ok(())
+    }
+
+    /// A control frame of this size was among what arrived.
+    fn took(&mut self, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        if self.bytes == 0 {
+            self.done();
+        }
+    }
+
+    /// The message is complete and handed over.
+    fn done(&mut self) {
+        self.bytes = 0;
+        self.since = None;
+        self.held = None;
+        self.paid = 0;
+    }
+
+    /// How long the message may still take, if one is arriving.
+    fn patience(&self) -> Option<Duration> {
+        let since = self.since?;
+        Some(MESSAGE_TIMEOUT.saturating_sub(since.elapsed()))
+    }
+}
+
 impl<S> SessionIo<S> {
-    fn new(inner: S) -> Self {
+    fn new(inner: S, budget: Option<(Arc<Buffers>, IpAddr)>) -> Self {
         SessionIo {
             inner,
             received: 0,
+            unfinished: Unfinished::new(budget),
             stalled: None,
         }
     }
@@ -481,7 +643,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for SessionIo<S> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        self.received += buf.filled().len().saturating_sub(before) as u64;
+        let arrived = buf.filled().len().saturating_sub(before);
+        self.received += arrived as u64;
+        if self.unfinished.arrived(arrived).is_err() {
+            return Poll::Ready(Err(io::Error::other("mod_buffer_limit reached")));
+        }
         result
     }
 }
@@ -586,6 +752,14 @@ mod tests {
         assert!(is_upgrade(&headers));
         assert!(!is_upgrade(&request_headers(&[("upgrade", "websocket")])));
         assert!(!is_upgrade(&request_headers(&[
+            ("connection", "notupgradeable"),
+            ("upgrade", "websocket")
+        ])));
+        assert!(is_upgrade(&request_headers(&[
+            ("connection", "keep-alive, Upgrade"),
+            ("upgrade", "WebSocket")
+        ])));
+        assert!(!is_upgrade(&request_headers(&[
             ("connection", "upgrade"),
             ("upgrade", "h2c")
         ])));
@@ -593,7 +767,8 @@ mod tests {
 
     #[test]
     fn origin_has_to_be_this_host() {
-        let allowed = |pairs: &[(&'static str, &str)]| origin_allowed(&request_headers(pairs));
+        let allowed =
+            |pairs: &[(&'static str, &str)]| origin_allowed(&request_headers(pairs), false);
         assert!(allowed(&[("host", "example.org")]));
         assert!(allowed(&[
             ("host", "Example.org:8080"),
@@ -605,6 +780,69 @@ mod tests {
         ]));
         assert!(!allowed(&[("host", "example.org"), ("origin", "null")]));
         assert!(!allowed(&[("origin", "http://example.org")]));
+        // Behind a proxy that speaks TLS the page came over HTTPS
+        assert!(allowed(&[
+            ("host", "example.org"),
+            ("origin", "HTTPS://example.org")
+        ]));
+        // Present but unusable is not the same as absent
+        assert!(!allowed(&[("host", "example.org"), ("origin", "")]));
+        assert!(!allowed(&[
+            ("host", "example.org"),
+            ("origin", "evil://example.org")
+        ]));
+        assert!(!allowed(&[
+            ("host", "example.org"),
+            ("origin", "http://example.org"),
+            ("origin", "http://evil.example")
+        ]));
+    }
+
+    #[test]
+    fn a_page_from_plain_http_does_not_open_a_tls_connection() {
+        let allowed =
+            |pairs: &[(&'static str, &str)]| origin_allowed(&request_headers(pairs), true);
+        assert!(allowed(&[("host", "example.org")]));
+        assert!(allowed(&[
+            ("host", "example.org"),
+            ("origin", "https://example.org")
+        ]));
+        assert!(!allowed(&[
+            ("host", "example.org"),
+            ("origin", "http://example.org")
+        ]));
+    }
+
+    #[test]
+    fn an_unfinished_message_is_paid_from_the_budget_and_timed() {
+        let client = IpAddr::from([127, 0, 0, 1]);
+        // 256 KiB, of which one client may hold 128 KiB
+        let buffers = Buffers::new(256 * 1024, 128 * 1024);
+        let mut first = Unfinished::new(Some((Arc::clone(&buffers), client)));
+        assert!(first.patience().is_none());
+        // What fits in the read buffer is free
+        assert!(first.arrived(UNFINISHED_FREE).is_ok());
+        assert!(first.held.is_none() && first.patience().is_some());
+        assert!(first.arrived(1).is_ok());
+        assert_eq!(first.paid, UNFINISHED_STEP);
+        assert!(first.arrived(UNFINISHED_STEP).is_ok());
+        assert_eq!(first.paid, 2 * UNFINISHED_STEP);
+        // The client's share is used up, for this connection and its others
+        assert!(first.arrived(UNFINISHED_STEP).is_err() && first.refused);
+        let mut second = Unfinished::new(Some((Arc::clone(&buffers), client)));
+        assert!(second.arrived(UNFINISHED_FREE + 1).is_err());
+        // A ping in between changes nothing, the end of the message frees it
+        first.took(CONTROL_FRAME_HEAD);
+        assert!(first.held.is_some());
+        first.done();
+        assert!(first.held.is_none() && first.patience().is_none());
+        let mut third = Unfinished::new(Some((buffers, client)));
+        assert!(third.arrived(UNFINISHED_FREE + 1).is_ok());
+        // Pings alone never start the clock for good
+        let mut idle = Unfinished::new(None);
+        assert!(idle.arrived(CONTROL_FRAME_HEAD).is_ok());
+        idle.took(CONTROL_FRAME_HEAD);
+        assert!(idle.patience().is_none());
     }
 
     #[test]
@@ -911,12 +1149,39 @@ mod tests {
     async fn slow_frame_counts_as_a_sign_of_life() {
         let mut client = connect(1 << 16);
         let frame = masked(TEXT, b"slowly");
-        // One byte every 20 s: never a silent ping interval, so never a ping
+        // One byte every 2 s: slow, but within the time a message has
         for byte in &frame {
             client.send(&[*byte]).await;
-            tokio::time::sleep(Duration::from_secs(20)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
         }
         assert_eq!(client.frame().await, (TEXT, b"slowly".to_vec()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_that_is_not_finished_in_time_closes_the_connection() {
+        let mut client = connect(1 << 16);
+        // The first fragment of a message whose end never comes
+        client.send(&masked(TEXT & 0x7F, b"slowly")).await;
+        let started = Instant::now();
+        // Pings in between do not buy time
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        client.send(&masked(PING, b"")).await;
+        assert_eq!(client.frame().await, (PONG, Vec::new()));
+        let (opcode, payload) = client.frame().await;
+        assert_eq!((opcode, &payload[..2]), (CLOSE, &1008u16.to_be_bytes()[..]));
+        assert_eq!(started.elapsed(), MESSAGE_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pings_alone_never_count_as_an_unfinished_message() {
+        let mut client = connect(1 << 16);
+        for _ in 0..5 {
+            client.send(&masked(PING, b"still here")).await;
+            assert_eq!(client.frame().await, (PONG, b"still here".to_vec()));
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        client.send(&masked(TEXT, b"hello")).await;
+        assert_eq!(client.frame().await, (TEXT, b"hello".to_vec()));
     }
 
     #[tokio::test(start_paused = true)]

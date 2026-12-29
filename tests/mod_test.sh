@@ -89,6 +89,12 @@ CONF
     mod wsecho ws_echo
     echo "mod_allow = wsecho ws"
     echo "ws_route = /wsecho wsecho"
+    # A small buffer budget: one address may hold 128K of it
+    mod wstight ws_echo
+    echo "mod_allow = wstight ws"
+    echo "ws_route = /wstight wstight"
+    echo "mod_max_response = wstight 128K"
+    echo "mod_buffer_limit = wstight 256K"
     mod headers headers /site
     mod echo t_echo
     mod trap t_trap

@@ -535,7 +535,8 @@ pub fn link(linker: &mut Linker<ModState>, caps: Caps) -> wasmtime::Result<()> {
             let Some(chunk) = read(data, ptr, len) else {
                 return E_FAULT;
             };
-            if state.response.body.len() + chunk.len() > state.max_response {
+            let draft = &state.response;
+            if draft.body.len() + draft.ws_bytes + chunk.len() > state.max_response {
                 return E_LIMIT;
             }
             state.response.body.extend_from_slice(chunk);
@@ -673,8 +674,9 @@ pub fn link(linker: &mut Linker<ModState>, caps: Caps) -> wasmtime::Result<()> {
                     return E_INVALID;
                 }
                 let draft = &mut state.response;
+                // The body and the messages of one call share mod_max_response
                 if draft.ws.len() >= MAX_WS_MESSAGES
-                    || draft.ws_bytes + payload.len() > state.max_response
+                    || draft.body.len() + draft.ws_bytes + payload.len() > state.max_response
                 {
                     return E_LIMIT;
                 }

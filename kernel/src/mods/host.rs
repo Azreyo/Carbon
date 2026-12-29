@@ -213,6 +213,9 @@ struct Mod {
     breaker: Mutex<Breaker>,
     clock: Arc<Clock>,
     exports_ws_close: bool,
+    /// Numbers its WebSocket connections. Each mod has its own, so none
+    /// learns how busy the others are.
+    next_connection: AtomicI64,
     /// `mod_buffer_limit`: kernel memory holding this mod's request and
     /// response bodies.
     buffers: Arc<Buffers>,
@@ -287,6 +290,7 @@ impl Mod {
             breaker: Mutex::new(Breaker::default()),
             clock,
             exports_ws_close,
+            next_connection: AtomicI64::new(1),
             buffers: Buffers::new(
                 usize::try_from(config.limits.buffer_limit).unwrap_or(usize::MAX),
                 usize::try_from(config.limits.max_body.max(config.limits.max_response))
@@ -1040,6 +1044,19 @@ fn request_head(
     })
 }
 
+/// Whether the client's upgrade request offered this subprotocol.
+fn offers_protocol(request: &HeaderMap, protocol: &HeaderValue) -> bool {
+    let offered = request.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter();
+    offered
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|offer| offer.trim().as_bytes() == protocol.as_bytes())
+}
+
+/// How often and how far apart a busy mod is told that a connection ended.
+const CLOSE_EVENT_TRIES: u32 = 3;
+const CLOSE_EVENT_PAUSE: Duration = Duration::from_secs(1);
+
 // WebSocket close codes the kernel sends for a mod.
 const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_TOO_BIG: u16 = 1009;
@@ -1066,7 +1083,9 @@ pub enum WsOpen {
 
 /// Why an event did not reach the mod.
 enum Unserved {
-    /// The mod is switched off, has no free instance or no buffer room.
+    /// The mod is switched off for a while.
+    Off,
+    /// No free instance or no room in the buffer budget.
     Busy,
     Failed,
 }
@@ -1080,7 +1099,7 @@ impl Mod {
         body: Bytes,
     ) -> Result<Outcome, Unserved> {
         if !lock(&self.breaker).allows(Instant::now()) {
-            return Err(Unserved::Busy);
+            return Err(Unserved::Off);
         }
         let held = self
             .buffers
@@ -1143,16 +1162,42 @@ impl WsSession {
         match self.module.event(self, Call::WsMessage(kind), body).await {
             Ok(Outcome::Done(draft, held)) => Ok(ws_reply(draft, held, false)),
             Ok(Outcome::Decline(draft, held)) => Ok(ws_reply(draft, held, true)),
-            Err(Unserved::Busy) => Err(CLOSE_TRY_LATER),
+            Err(Unserved::Off | Unserved::Busy) => Err(CLOSE_TRY_LATER),
             Ok(_) | Err(Unserved::Failed) => Err(CLOSE_MOD_FAILED),
         }
     }
 
-    /// Tells the mod that the connection is gone.
+    /// Tells the mod that the connection is gone. A busy mod is asked again
+    /// a few times; a mod that is switched off or fails is not told.
     pub async fn closed(&self) {
-        if self.module.exports_ws_close {
-            let _ = self.module.event(self, Call::WsClose, Bytes::new()).await;
+        if !self.module.exports_ws_close {
+            return;
         }
+        for attempt in 0..CLOSE_EVENT_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(CLOSE_EVENT_PAUSE).await;
+            }
+            match self.module.event(self, Call::WsClose, Bytes::new()).await {
+                Err(Unserved::Busy) => {}
+                _ => return,
+            }
+        }
+        log_warn!(
+            Category::Mod,
+            "[{}] too busy to be told that connection {} has ended",
+            self.module.name,
+            self.id
+        );
+    }
+
+    /// The address of the client.
+    pub fn client(&self) -> IpAddr {
+        self.client
+    }
+
+    /// The mod's buffer budget, which also pays for a message while it arrives.
+    pub fn buffers(&self) -> Arc<Buffers> {
+        Arc::clone(&self.module.buffers)
     }
 }
 
@@ -1166,14 +1211,12 @@ impl ModHost {
     /// Asks the mod on a `ws_route` whether a connection may be opened. The
     /// request has passed the kernel's own handshake checks.
     pub async fn ws_open<B>(&self, index: usize, request: &Request<B>, conn: &Conn) -> WsOpen {
-        static NEXT_ID: AtomicI64 = AtomicI64::new(1);
-
         let module = &self.mods[index];
         let session = WsSession {
             module: Arc::clone(module),
             head: request_head(request.method(), request.uri(), request.headers(), conn.ip),
             client: conn.ip,
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: module.next_connection.fetch_add(1, Ordering::Relaxed),
         };
         let req = RequestInfo::of(request, false);
         let refuse = |status: StatusCode| {
@@ -1186,9 +1229,15 @@ impl ModHost {
                 // The handshake headers belong to the kernel, except the
                 // choice of a subprotocol
                 let mut headers = draft.headers.clone();
-                headers.retain(|(name, _)| {
+                let mut chosen = false;
+                headers.retain(|(name, value)| {
+                    if name == header::SEC_WEBSOCKET_PROTOCOL {
+                        // One subprotocol, and one the client offered
+                        let keep = !chosen && offers_protocol(request.headers(), value);
+                        chosen |= keep;
+                        return keep;
+                    }
                     !name.as_str().starts_with("sec-websocket-")
-                        || name == header::SEC_WEBSOCKET_PROTOCOL
                 });
                 WsOpen::Accepted(session, headers, ws_reply(draft, held, false))
             }
@@ -1196,7 +1245,7 @@ impl ModHost {
                 draft.status.get_or_insert(StatusCode::FORBIDDEN.as_u16());
                 WsOpen::Refused(respond(draft, held, &req))
             }
-            Err(Unserved::Busy) => refuse(StatusCode::SERVICE_UNAVAILABLE),
+            Err(Unserved::Off | Unserved::Busy) => refuse(StatusCode::SERVICE_UNAVAILABLE),
             Ok(_) | Err(Unserved::Failed) => refuse(StatusCode::INTERNAL_SERVER_ERROR),
         }
     }

@@ -255,7 +255,9 @@ ws_route = /chat chat
 The same prefix may also have a `mod_route`: upgrade requests become
 connections, other requests stay requests. An upgrade request that no
 `ws_route` covers is handled as an ordinary request. The kernel only opens
-connections from the site's own origin.
+connections from the site's own origin: a request with an `Origin` header must
+name the host of its `Host` header, and on a TLS connection the origin must be
+`https`. Requests without `Origin` (not browsers) pass.
 
 The mod gets events:
 
@@ -270,20 +272,32 @@ connection (path, query, headers, client address), and the request body is the
 message. A refused connection gets the response the mod built in
 `carbon_on_ws_open`, with status 403 if it set none. When it accepts, headers it
 set go into the handshake response; of the `Sec-WebSocket-*` headers only
-`Sec-WebSocket-Protocol` is the mod's to set.
+`Sec-WebSocket-Protocol` is the mod's to set, with one value, and only one the
+client offered. Anything else in those headers is left out.
 
 `ws_send` queues a message for the connection of the current event. The
 messages are sent when the event returns. `ws_close` closes the connection
 after them. Messages may also be queued in `carbon_on_ws_open`: they are sent
-first. One event may queue 256 messages and `mod_max_response` bytes. A message
-from the client may have `mod_max_body` bytes, and never more than 1 MiB; a
-larger one closes the connection with code 1009.
+first. One event may queue 256 messages, and its messages and response body
+together may have `mod_max_response` bytes. A message from the client may have
+`mod_max_body` bytes, and never more than 1 MiB; a larger one closes the
+connection with code 1009.
+
+A message from the client is kernel memory while it arrives. More than 16 KiB of
+an unfinished message is paid from `mod_buffer_limit`, like a request body, and
+a message has 30 seconds from its first byte to its last. Each message counts
+as one request for the client's rate limit.
 
 **Any free instance takes an event.** An instance does not belong to a
 connection, and two events of one connection may run in different instances.
 Do not keep what belongs to a connection in statics. `ws_conn_id` gives a
 number that is the same in all events of a connection and different for every
-connection. Events of one connection run one after the other.
+connection of the mod. Events of one connection run one after the other.
+
+`carbon_on_ws_close` is told about every connection the mod accepted, also one
+whose client left before the handshake was complete. It is not a guarantee: a
+mod that is busy is asked three times, and a mod that is switched off, or a
+server that is stopping, is not told. Do not build on it what must not be lost.
 
 Every event runs under the limits of a request: `mod_cpu_ms`, the memory limit,
 the instance pool and the buffer budget. If an event fails, the connection is
@@ -294,6 +308,7 @@ closed:
 | Trap, CPU limit, unknown return value | 1011 |
 | Mod switched off, all instances busy, `mod_buffer_limit` reached | 1013 |
 | Message larger than `mod_max_body` | 1009 |
+| Message not complete after 30 s, client over the rate limit | 1008 |
 
 In Rust:
 

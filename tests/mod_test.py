@@ -676,8 +676,8 @@ def test_file():
 class WS:
     """A WebSocket client: the handshake, masked frames out, frames in."""
 
-    def __init__(self, path, extra=""):
-        self.source = next_source()
+    def __init__(self, path, extra="", source=None):
+        self.source = source or next_source()
         self.s = socket.create_connection((HOST, PORT), timeout=TIMEOUT,
                                           source_address=self.source)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -708,19 +708,22 @@ class WS:
             self.buffer += chunk
         return self.buffer
 
-    def send(self, payload, opcode=None):
+    def send(self, payload, opcode=None, fin=True):
+        """Sends one frame. fin=False starts or continues a message that is
+        not complete; opcode 0 continues one."""
         if opcode is None:
             opcode = 1 if isinstance(payload, str) else 2
         if isinstance(payload, str):
             payload = payload.encode()
         mask = os.urandom(4)
         n = len(payload)
+        first = (0x80 if fin else 0) | opcode
         if n < 126:
-            head = bytes([0x80 | opcode, 0x80 | n])
+            head = bytes([first, 0x80 | n])
         elif n < 65536:
-            head = bytes([0x80 | opcode, 0x80 | 126]) + struct.pack(">H", n)
+            head = bytes([first, 0x80 | 126]) + struct.pack(">H", n)
         else:
-            head = bytes([0x80 | opcode, 0x80 | 127]) + struct.pack(">Q", n)
+            head = bytes([first, 0x80 | 127]) + struct.pack(">Q", n)
         self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
     def _need(self, n):
@@ -762,6 +765,111 @@ class WS:
             self.s.close()
         except OSError:
             pass
+
+
+SLOW = {}
+
+
+def start_slow_message():
+    """Opens a connection and sends the start of a message that never ends.
+    The kernel gives a message 30 s; finish_slow_message looks at the end."""
+    a = WS("/wsecho")
+    a.send(b"the start of something", fin=False)
+    a.send(b"", opcode=9)
+    SLOW.update(ws=a, at=time.monotonic(), alive=a.recv() == (10, b""))
+
+
+def finish_slow_message():
+    if "ws" not in SLOW:
+        return
+    a = SLOW["ws"]
+    # Not closed early: nothing may be waiting before the 30 s are over
+    early = a.recv(timeout=0.05) if time.monotonic() - SLOW["at"] < 28 else None
+    end = early or a.recv(timeout=max(1.0, 34 - (time.monotonic() - SLOW["at"])))
+    check("ws: a message that is not finished within 30 s closes the connection (1008), "
+          "a ping in between changes nothing",
+          SLOW["alive"] and early is None
+          and end == ("close", 1008, "message not finished in time"),
+          f"{end}, early: {early}, ping answered: {SLOW['alive']}")
+    a.close()
+
+
+def test_ws_limits():
+    """What a client cannot do to a mod through its WebSocket connections."""
+    # A message that is still arriving is kernel memory, paid from the mod's
+    # buffer budget. /wstight has 256K, of which one address may hold 128K.
+    one, other = next_source(), next_source()
+    if one is None:
+        print("       ws: no spare source addresses, budget checks skipped")
+    else:
+        part = b"p" * (60 * 1024)
+        a, b, c = (WS("/wstight", source=one) for _ in range(3))
+        a.send(part, fin=False)
+        b.send(part, fin=False)
+        time.sleep(0.3)
+        c.send(part, fin=False)
+        end = c.recv()
+        check("ws: unfinished messages of one address stop at its share of mod_buffer_limit",
+              end == ("close", 1013, "") or end is None, end)
+        d = WS("/wstight", source=other)
+        d.send(part, fin=False)
+        d.send(b"end", opcode=0)
+        check("ws: another address is still served, fragments arrive as one message",
+              d.recv() == (2, part + b"end"))
+        # Finishing a message gives its part of the budget back
+        a.send(b"", opcode=0)
+        got = a.recv()
+        e = WS("/wstight", source=one)
+        e.send(part, fin=False)
+        e.send(b"", opcode=0)
+        check("ws: a finished message frees the budget for the address",
+              got == (2, part) and e.recv() == (2, part), got and len(got[1]))
+        for ws in (a, b, c, d, e):
+            ws.close()
+
+    # A message costs the mod what a request costs, and counts as one
+    limit = None
+    for line in log_lines() if ARGS.log else []:
+        if "rate limit set to" in line:
+            limit = int(line.split("rate limit set to")[1].split()[0])
+    if limit is None or limit > 20000:
+        print("       ws: rate limit unknown, message flood check skipped")
+    else:
+        a = WS("/wsecho")
+        echoed = 0
+        end = a.ask("m")
+        while end == (1, "m") and echoed < limit + 100:
+            echoed += 1
+            end = a.ask("m")
+        check(f"ws: messages count for the rate limit ({limit} a minute): the flood is cut off",
+              end == ("close", 1008, "") and limit - 5 <= echoed <= limit, f"{echoed} echoed, {end}")
+        a.close()
+        b = WS("/wsecho")
+        check("ws: ... and other addresses are not affected",
+              b.status == 101 and b.ask("x") == (1, "x"))
+        b.close()
+
+    # The handshake
+    host = f"{HOST}:{PORT}"
+    a = WS("/wsecho", f"Origin: https://{host}\r\n")
+    check("ws: a page of this site may connect, also when a proxy in front speaks TLS",
+          a.status == 101, a.status)
+    a.close()
+    for name, extra in (("another site", "Origin: http://evil.example\r\n"),
+                        ("an unknown scheme", f"Origin: evil://{host}\r\n"),
+                        ("an empty Origin", "Origin:\r\n"),
+                        ("two Origins", f"Origin: http://{host}\r\nOrigin: http://evil.example\r\n")):
+        a = WS("/wsecho", extra)
+        check(f"ws: {name} is refused with 403", a.status == 403, a.status)
+        a.close()
+    a = WS("/ws?proto", "Sec-WebSocket-Protocol: other\r\n")
+    check("ws: a subprotocol the client did not offer is not confirmed",
+          a.status == 101 and "sec-websocket-protocol" not in a.headers, a.headers)
+    a.close()
+    a = WS("/wsecho", "Content-Length: 5\r\n")
+    check("ws: an upgrade request that announces a body is refused with 400",
+          a.status == 400, a.status)
+    a.close()
 
 
 def test_ws():
@@ -903,6 +1011,8 @@ def test_ws():
     check("ws_echo: the kernel answers a close", a.recv() == ("close", 1000, ""))
     a.close()
 
+    test_ws_limits()
+
     if ARGS.log:
         check("ws: the message limit was seen by the mod",
               log_has("[ws] says: accepted 256 messages"))
@@ -917,6 +1027,10 @@ def test_ws():
 def main():
     start = time.monotonic()
     first = started() if ARGS.pid else None
+    try:
+        start_slow_message()
+    except Exception as error:
+        check("start_slow_message ran to the end", False, repr(error))
     for test in (test_sandbox, test_headers, test_echo, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
@@ -924,6 +1038,10 @@ def main():
             test()
         except Exception as error:  # a dead server must not hide the other checks
             check(f"{test.__name__} ran to the end", False, repr(error))
+    try:
+        finish_slow_message()
+    except Exception as error:
+        check("finish_slow_message ran to the end", False, repr(error))
     a = get("/index.html")
     check("end: static files are still served", a.status == 200 and b"<html" in a.body.lower(), a)
     if ARGS.pid:

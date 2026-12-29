@@ -257,7 +257,7 @@ fn wants_keep_alive(version: Version, headers: &HeaderMap) -> bool {
 }
 
 /// A request that announces a body. Static files never take one.
-fn has_body(headers: &HeaderMap) -> bool {
+pub fn has_body(headers: &HeaderMap) -> bool {
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return true;
     }
@@ -361,7 +361,7 @@ pub async fn handle(
             Some(https_redirect(&kernel.config, &req, false))
         } else if !kernel.rate_limiter.check(conn.ip) {
             Some(too_many_requests(&req))
-        } else if upgrade && !websocket::origin_allowed(request.headers()) {
+        } else if upgrade && !websocket::origin_allowed(request.headers(), conn.tls) {
             log_warn!(
                 Category::Security,
                 "{} WebSocket upgrade from foreign origin refused",

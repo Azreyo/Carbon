@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use carbon::config::{self, Sandbox};
+use carbon::config::{self, LogMode, Sandbox};
 use carbon::http::Kernel;
 use carbon::logging::{self, Category};
 use carbon::mods::host::ModHost;
@@ -11,6 +11,17 @@ use carbon::route::RouteTable;
 use carbon::services::proxy::Proxy;
 use carbon::services::static_files::StaticFiles;
 use carbon::{log_error, log_info, log_warn, net, sandbox};
+
+/// Logs why the server cannot start. With `log_mode = off` the log is
+/// silent, and a server that gives up must still say why.
+macro_rules! fatal {
+    ($quiet:expr, $category:expr, $($message:tt)*) => {{
+        log_error!($category, $($message)*);
+        if $quiet {
+            eprintln!($($message)*);
+        }
+    }};
+}
 
 fn main() -> ExitCode {
     let path = std::env::args()
@@ -34,10 +45,12 @@ fn main() -> ExitCode {
 }
 
 fn run(config: config::Config) -> ExitCode {
+    let quiet = config.log_mode == LogMode::Off;
     let static_files = match StaticFiles::new(&config.www_path) {
         Ok(static_files) => static_files,
         Err(err) => {
-            log_error!(
+            fatal!(
+                quiet,
                 Category::General,
                 "www_path '{}' is not accessible: {err}",
                 config.www_path
@@ -62,7 +75,7 @@ fn run(config: config::Config) -> ExitCode {
         match net::tls_acceptor(&config) {
             Ok(acceptor) => Some(acceptor),
             Err(message) => {
-                log_error!(Category::Ssl, "{message}");
+                fatal!(quiet, Category::Ssl, "{message}");
                 return ExitCode::FAILURE;
             }
         }
@@ -73,7 +86,7 @@ fn run(config: config::Config) -> ExitCode {
     let proxy = match Proxy::new(&config) {
         Ok(proxy) => proxy,
         Err(message) => {
-            log_error!(Category::Network, "{message}");
+            fatal!(quiet, Category::Network, "{message}");
             return ExitCode::FAILURE;
         }
     };
@@ -81,7 +94,7 @@ fn run(config: config::Config) -> ExitCode {
     let mods = match ModHost::load(&config) {
         Ok(mods) => mods,
         Err(message) => {
-            log_error!(Category::Mod, "{message}");
+            fatal!(quiet, Category::Mod, "{message}");
             return ExitCode::FAILURE;
         }
     };
@@ -92,7 +105,7 @@ fn run(config: config::Config) -> ExitCode {
     // on, and before the first thread, the first listener and the first
     // instruction of a mod, the kernel keeps only what serving needs.
     if let Err(message) = enter_sandbox(&config, static_files.root()) {
-        log_error!(Category::Security, "{message}");
+        fatal!(quiet, Category::Security, "{message}");
         return ExitCode::FAILURE;
     }
 
@@ -105,13 +118,13 @@ fn run(config: config::Config) -> ExitCode {
     let runtime = match runtime.build() {
         Ok(runtime) => runtime,
         Err(err) => {
-            log_error!(Category::General, "Cannot start the runtime: {err}");
+            fatal!(quiet, Category::General, "Cannot start the runtime: {err}");
             return ExitCode::FAILURE;
         }
     };
     // Starts one instance of every mod; a mod that cannot run stops the start
     if let Err(message) = runtime.block_on(mods.start()) {
-        log_error!(Category::Mod, "{message}");
+        fatal!(quiet, Category::Mod, "{message}");
         return ExitCode::FAILURE;
     }
     let (stop, stopping) = tokio::sync::watch::channel(false);
@@ -127,7 +140,7 @@ fn run(config: config::Config) -> ExitCode {
     match runtime.block_on(net::run(kernel, tls, stop)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            log_error!(Category::Network, "{err}");
+            fatal!(quiet, Category::Network, "{err}");
             ExitCode::FAILURE
         }
     }
@@ -184,7 +197,7 @@ fn enter_sandbox(config: &config::Config, web_root: &Path) -> Result<(), String>
 
 /// The directory the log file is written and rotated in, if there is one.
 fn log_dir(config: &config::Config) -> Option<PathBuf> {
-    if config.log_file.is_empty() {
+    if config.log_file.is_empty() || config.log_mode == LogMode::Off {
         return None;
     }
     let dir = match Path::new(&config.log_file).parent() {
