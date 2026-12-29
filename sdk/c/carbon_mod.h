@@ -85,6 +85,22 @@ CARBON_IMPORT("resp_body") int32_t carbon_resp_body(const void *ptr, size_t len)
  * Needs "static". Returns 0 or an error code. */
 CARBON_IMPORT("resp_file") int32_t carbon_resp_file(const char *path, size_t len);
 
+/* WebSocket, for a mod on a ws_route. Needs "ws". A mod exports
+ *   int32_t carbon_on_ws_message(int32_t kind)   0 keeps the connection, 1 closes it
+ * and optionally
+ *   int32_t carbon_on_ws_open(void)    0 accepts, 1 refuses with the response the mod built
+ *   int32_t carbon_on_ws_close(void)   the connection is gone
+ * During these the request functions describe the request that opened the
+ * connection and the body is the message. Any free instance gets an event. */
+#define CARBON_WS_TEXT 1
+#define CARBON_WS_BINARY 2
+/* Queues a message for the connection of the current event. Returns 0 or an error code. */
+CARBON_IMPORT("ws_send") int32_t carbon_ws_send(int32_t kind, const void *ptr, size_t len);
+/* Closes the connection after the queued messages. Returns 0 or an error code. */
+CARBON_IMPORT("ws_close") int32_t carbon_ws_close(int32_t code, const char *reason, size_t len);
+/* A number for the connection, the same in all its events. */
+CARBON_IMPORT("ws_conn_id") int64_t carbon_ws_conn_id(void);
+
 /* Returns a block aligned to at least 16 bytes, or NULL when out of memory. */
 CARBON_IMPORT("mem_alloc") void *carbon_mem_alloc(size_t size, int32_t scope);
 /* Frees a block (NULL is allowed). Returns 0, or CARBON_E_INVALID for an unknown pointer. */

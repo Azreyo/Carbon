@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "hello",
     "headers",
+    "ws_echo",
     "tests/t_echo",
     "tests/t_trap",
     "tests/t_spin",
@@ -20,6 +21,7 @@ members = [
     "tests/t_badabi",
     "tests/t_noexport",
     "tests/t_badimport",
+    "tests/t_ws",
 ]
 
 [workspace.package]

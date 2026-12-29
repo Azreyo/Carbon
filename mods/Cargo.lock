@@ -117,3 +117,17 @@ version = "0.1.0"
 dependencies = [
  "carbon-mod",
 ]
+
+[[package]]
+name = "t_ws"
+version = "0.1.0"
+dependencies = [
+ "carbon-mod",
+]
+
+[[package]]
+name = "ws_echo"
+version = "0.1.0"
+dependencies = [
+ "carbon-mod",
+]

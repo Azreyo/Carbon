@@ -115,6 +115,8 @@ pub struct Config {
     pub proxy_max_body: u64,
     pub mods: Vec<ModConfig>,
     pub mod_routes: Vec<ModRoute>,
+    /// WebSocket connections under a prefix go to a mod (`ws_route`).
+    pub ws_routes: Vec<ModRoute>,
 }
 
 impl Default for Config {
@@ -139,6 +141,7 @@ impl Default for Config {
             proxy_max_body: 10 * 1024 * 1024,
             mods: Vec::new(),
             mod_routes: Vec::new(),
+            ws_routes: Vec::new(),
         }
     }
 }
@@ -209,6 +212,7 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     // Lines about mods refer to each other by name and may come in any order,
     // so they are kept as written and put together after the loop.
     let mut mod_routes: Vec<(String, usize)> = Vec::new();
+    let mut ws_routes: Vec<(String, usize)> = Vec::new();
     let mut mod_allows: Vec<(String, usize)> = Vec::new();
     let mut mod_limits: Vec<(String, String, usize)> = Vec::new();
 
@@ -310,6 +314,7 @@ fn parse(content: &[u8]) -> Result<Config, String> {
                 });
             }
             "mod_route" => mod_routes.push((value.into(), number)),
+            "ws_route" => ws_routes.push((value.into(), number)),
             "mod_allow" => mod_allows.push((value.into(), number)),
             "mod_memory_limit" | "mod_cpu_ms" | "mod_instances" | "mod_max_requests"
             | "mod_leak_action" | "mod_max_body" | "mod_max_response" | "mod_buffer_limit" => {
@@ -329,7 +334,13 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     https_port.apply(&mut config.https_port, 1, 65535)?;
     max_threads.apply(&mut config.max_threads, 0, int_max)?;
     max_connections.apply(&mut config.max_connections, 0, int_max)?;
-    finish_mods(&mut config, &mod_routes, &mod_allows, &mod_limits)?;
+    finish_mods(
+        &mut config,
+        &mod_routes,
+        &ws_routes,
+        &mod_allows,
+        &mod_limits,
+    )?;
     Ok(config)
 }
 
@@ -337,6 +348,7 @@ fn parse(content: &[u8]) -> Result<Config, String> {
 fn finish_mods(
     config: &mut Config,
     routes: &[(String, usize)],
+    ws_routes: &[(String, usize)],
     allows: &[(String, usize)],
     limits: &[(String, String, usize)],
 ) -> Result<(), String> {
@@ -379,6 +391,7 @@ fn finish_mods(
         let granted = &mut config.mods[index].caps;
         granted.log |= caps.log;
         granted.static_files |= caps.static_files;
+        granted.ws |= caps.ws;
     }
 
     for (value, line) in routes {
@@ -408,6 +421,33 @@ fn finish_mods(
             module,
         });
     }
+    for (value, line) in ws_routes {
+        let (prefix, name) = two_words(value)
+            .filter(|(prefix, _)| prefix.starts_with('/'))
+            .ok_or_else(|| {
+                format!("invalid ws_route on line {line}: expected \"</prefix> <name>\"")
+            })?;
+        let module = index_of(&config.mods, name, *line)?;
+        if config.ws_routes.iter().any(|route| route.prefix == prefix) {
+            return Err(format!(
+                "the prefix {prefix} on line {line} already has a ws_route"
+            ));
+        }
+        if !config.mods[module].caps.ws {
+            return Err(format!(
+                "ws_route on line {line}: grant the mod WebSocket with \"mod_allow = {name} ws\""
+            ));
+        }
+        if config.ws_routes.len() >= MAX_MOD_ROUTES {
+            return Err(format!(
+                "more than {MAX_MOD_ROUTES} ws_route lines (line {line})"
+            ));
+        }
+        config.ws_routes.push(ModRoute {
+            prefix: prefix.into(),
+            module,
+        });
+    }
     for module in &config.mods {
         let limits = &module.limits;
         // One body of the largest size must fit, or the mod could answer nobody
@@ -419,9 +459,10 @@ fn finish_mods(
         }
     }
     for (index, module) in config.mods.iter().enumerate() {
-        if !config.mod_routes.iter().any(|route| route.module == index) {
+        let routed = |routes: &[ModRoute]| routes.iter().any(|route| route.module == index);
+        if !routed(&config.mod_routes) && !routed(&config.ws_routes) {
             eprintln!(
-                "Warning: mod '{}' has no mod_route and gets no requests",
+                "Warning: mod '{}' has no mod_route or ws_route and gets no requests",
                 module.name
             );
         }
@@ -659,6 +700,7 @@ mod tests {
             proxy_max_body: 12,
             mods: Vec::new(),
             mod_routes: Vec::new(),
+            ws_routes: Vec::new(),
         };
         assert_eq!(config, expected);
     }
@@ -927,6 +969,21 @@ mod tests {
         assert!(err("mod_leak_action = panic\n").contains("warn or recycle"));
         assert!(err("mod_max_body = 2G\n").contains("at most 1G"));
         assert!(err("mod_max_response = 2G\n").contains("at most 1G"));
+        assert!(
+            err("mod = a a.wasm\nws_route = /ws a\n").contains("mod_allow = a ws"),
+            "a ws_route needs the ws capability"
+        );
+        assert!(
+            err("mod = a a.wasm\nmod_allow = a ws\nws_route = ws a\n").contains("invalid ws_route")
+        );
+        assert!(
+            err("mod = a a.wasm\nmod_allow = a ws\nws_route = / a\nws_route = / a\n")
+                .contains("already has a ws_route")
+        );
+        // The same prefix may carry requests and WebSocket connections
+        let both = ok("mod = a a.wasm\nmod_allow = a ws\nmod_route = /a a\nws_route = /a a\n");
+        assert_eq!(both.ws_routes, both.mod_routes);
+        assert!(both.mods[0].caps.ws);
         assert!(err("mod_buffer_limit = 1K\n").contains("between 64K and 64G"));
         assert!(
             err("mod = a a.wasm\nmod_route = /a a\nmod_max_body = 64M\n")

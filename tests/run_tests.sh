@@ -49,6 +49,12 @@ proxy_timeout = 2
 proxy_max_body = 65536
 EOF
 
+# More configuration for the server under test, such as the mod that answers
+# WebSocket messages in the Rust kernel (see tests/rust_tests.sh)
+if [ -n "${CARBON_EXTRA_CONF:-}" ]; then
+    cat "$CARBON_EXTRA_CONF" >> "$RUN_DIR/server.conf"
+fi
+
 cd "$RUN_DIR"
 # Backend for the reverse-proxy checks (BACKEND_PORT + 1 stays unused: the 502 test)
 python3 "$ROOT/tests/proxy_backend.py" "$BACKEND_PORT" > backend.out 2>&1 &

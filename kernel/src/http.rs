@@ -342,7 +342,14 @@ pub async fn handle(
     let uri = request.uri().clone();
     let version = request.version();
     let target = kernel.routes.resolve(uri.path());
-    let upgrade = kernel.config.enable_websocket && websocket::is_upgrade(request.headers());
+    // A WebSocket connection goes to the mod on its ws_route. An upgrade
+    // request no ws_route covers is an ordinary request.
+    let ws_target = if kernel.config.enable_websocket && websocket::is_upgrade(request.headers()) {
+        kernel.routes.resolve_ws(uri.path())
+    } else {
+        None
+    };
+    let upgrade = ws_target.is_some();
 
     // Checks every kind of request has to pass. A refused request may carry a
     // body nobody reads, so those answers close the connection.
@@ -354,10 +361,7 @@ pub async fn handle(
             Some(https_redirect(&kernel.config, &req, false))
         } else if !kernel.rate_limiter.check(conn.ip) {
             Some(too_many_requests(&req))
-        } else if upgrade
-            && target == Target::Static
-            && !websocket::origin_allowed(request.headers())
-        {
+        } else if upgrade && !websocket::origin_allowed(request.headers()) {
             log_warn!(
                 Category::Security,
                 "{} WebSocket upgrade from foreign origin refused",
@@ -371,6 +375,9 @@ pub async fn handle(
 
     let mut response = match (refused, target) {
         (Some(response), _) => response,
+        (None, _) if let Some(module) = ws_target => {
+            websocket::upgrade(&kernel, &conn, request, module).await
+        }
         (None, Target::Proxy(route)) => {
             kernel
                 .proxy
@@ -383,7 +390,6 @@ pub async fn handle(
                 .handle(index, request, &kernel, &conn, keep_alive)
                 .await
         }
-        (None, Target::Static) if upgrade => websocket::upgrade(&kernel, &conn, request),
         (None, Target::Static) => {
             let req = RequestInfo::of(&request, keep_alive);
             if req.method != Method::GET && req.method != Method::HEAD {

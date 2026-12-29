@@ -3,7 +3,8 @@
 //!
 //! The transport (handshake, framing, limits, ping, close, shutdown) does not
 //! know what the messages mean. Every complete message goes to an [`App`],
-//! which answers with the messages to send.
+//! which is the mod on the connection's `ws_route`; it answers with the
+//! messages to send.
 
 use std::fmt;
 use std::io;
@@ -29,6 +30,8 @@ use tokio_tungstenite::tungstenite::{self, Utf8Bytes};
 
 use crate::http::{Body, Conn, Kernel, RequestInfo, empty, status_response};
 use crate::logging::Category;
+use crate::mods::buffers::Held;
+use crate::mods::host::{WsOpen, WsSession};
 use crate::{log_debug, log_info};
 
 /// Largest frame payload accepted from a client.
@@ -111,15 +114,22 @@ fn handshake(method: &Method, version: Version, headers: &HeaderMap) -> Option<H
     HeaderValue::from_str(&derive_accept_key(key)).ok()
 }
 
-/// Answers an upgrade request: 101 and a running session, or an error.
-pub fn upgrade(
+/// Answers an upgrade request on the `ws_route` of the mod with this index:
+/// 101 and a running session, or an error.
+pub async fn upgrade(
     kernel: &Arc<Kernel>,
     conn: &Arc<Conn>,
     request: Request<Incoming>,
+    module: usize,
 ) -> Response<Body> {
     let Some(accept) = handshake(request.method(), request.version(), request.headers()) else {
         let req = RequestInfo::of(&request, false);
         return status_response(StatusCode::BAD_REQUEST, &req, false, None);
+    };
+    let (session, extra_headers, greeting) = match kernel.mods.ws_open(module, &request, conn).await
+    {
+        WsOpen::Accepted(session, headers, greeting) => (session, headers, greeting),
+        WsOpen::Refused(response) => return response,
     };
     log_info!(
         Category::WebSocket,
@@ -146,7 +156,7 @@ pub fn upgrade(
             }
             Err(_) => return,
         };
-        let end = session(io, App::Echo, stopping).await;
+        let end = self::session(io, App::Mod(session), greeting, stopping).await;
         log_debug!(
             Category::WebSocket,
             "WebSocket connection from {} {end}",
@@ -160,6 +170,9 @@ pub fn upgrade(
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    for (name, value) in extra_headers {
+        headers.append(name, value);
+    }
     response
 }
 
@@ -170,18 +183,53 @@ pub enum Message {
     Binary(Bytes),
 }
 
+/// What an application wants done after an event.
+#[derive(Default)]
+pub struct Reply {
+    pub messages: Vec<Message>,
+    /// Close the connection after the messages, with this code and reason.
+    pub close: Option<(u16, String)>,
+    /// The messages' share of the mod's buffer budget, until they are sent.
+    pub held: Option<Held>,
+}
+
 /// What is behind a session: it gets every complete message and answers with
-/// the messages to send. Mods will be further variants.
-#[derive(Debug)]
+/// the messages to send.
 pub enum App {
-    /// Sends every message back.
+    /// A mod; the kernel has no WebSocket application of its own.
+    Mod(WsSession),
+    /// Sends every message back, to test the transport without a mod.
+    #[cfg(test)]
     Echo,
 }
 
 impl App {
-    fn on_message(&mut self, message: Message) -> Vec<Message> {
+    /// `Err` is the code to close the connection with.
+    async fn on_message(&mut self, message: Message) -> Result<Reply, u16> {
         match self {
-            App::Echo => vec![message],
+            App::Mod(session) => session.message(message).await,
+            #[cfg(test)]
+            App::Echo => Ok(Reply {
+                messages: vec![message],
+                ..Reply::default()
+            }),
+        }
+    }
+
+    /// The largest message the application takes, at most `MAX_MESSAGE_SIZE`.
+    fn max_message(&self) -> usize {
+        match self {
+            App::Mod(session) => session.max_message().min(MAX_MESSAGE_SIZE),
+            #[cfg(test)]
+            App::Echo => MAX_MESSAGE_SIZE,
+        }
+    }
+
+    async fn on_close(&mut self) {
+        match self {
+            App::Mod(session) => session.closed().await,
+            #[cfg(test)]
+            App::Echo => {}
         }
     }
 }
@@ -220,24 +268,57 @@ fn close_code(error: &WsError) -> Option<u16> {
 }
 
 /// Runs one session on an upgraded connection until it ends.
-async fn session<S>(io: S, mut app: App, mut stopping: watch::Receiver<bool>) -> End
+async fn session<S>(
+    io: S,
+    mut app: App,
+    greeting: Reply,
+    mut stopping: watch::Receiver<bool>,
+) -> End
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let config = WebSocketConfig::default()
         .read_buffer_size(READ_BUFFER_SIZE)
-        .max_frame_size(Some(MAX_FRAME_PAYLOAD))
-        .max_message_size(Some(MAX_MESSAGE_SIZE));
+        // A message the application would refuse is not collected either
+        .max_frame_size(Some(app.max_message().min(MAX_FRAME_PAYLOAD)))
+        .max_message_size(Some(app.max_message()));
     let mut ws =
         WebSocketStream::from_raw_socket(SessionIo::new(io), Role::Server, Some(config)).await;
 
-    let end = tokio::select! {
+    let (end, reason) = tokio::select! {
         biased;
-        () = stopped(&mut stopping) => End::Close(CLOSE_GOING_AWAY),
-        end = serve(&mut ws, &mut app) => end,
+        () = stopped(&mut stopping) => (End::Close(CLOSE_GOING_AWAY), String::new()),
+        ended = serve(&mut ws, &mut app, greeting) => ended,
     };
-    finish(&mut ws, end).await;
+    finish(&mut ws, end, reason).await;
+    // A server that is stopping has no time for goodbyes
+    if !*stopping.borrow() {
+        app.on_close().await;
+    }
     end
+}
+
+/// Sends what the application answered. Returns the close it asked for, or
+/// `Err` when the peer is gone.
+async fn deliver<S>(
+    ws: &mut WebSocketStream<SessionIo<S>>,
+    reply: Reply,
+) -> Result<Option<(u16, String)>, ()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if reply.messages.is_empty() {
+        return Ok(reply.close);
+    }
+    for message in reply.messages {
+        let message = match message {
+            Message::Text(text) => tungstenite::Message::Text(text),
+            Message::Binary(data) => tungstenite::Message::Binary(data),
+        };
+        ws.feed(message).await.map_err(|_| ())?;
+    }
+    ws.flush().await.map_err(|_| ())?;
+    Ok(reply.close)
 }
 
 /// Resolves when the server is stopping.
@@ -247,11 +328,21 @@ async fn stopped(stopping: &mut watch::Receiver<bool>) {
 }
 
 /// Passes messages to the application and its answers back, and pings a peer
-/// that is silent.
-async fn serve<S>(ws: &mut WebSocketStream<SessionIo<S>>, app: &mut App) -> End
+/// that is silent. Returns how the session ends and the reason to give.
+async fn serve<S>(
+    ws: &mut WebSocketStream<SessionIo<S>>,
+    app: &mut App,
+    greeting: Reply,
+) -> (End, String)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let plain = |end: End| (end, String::new());
+    match deliver(ws, greeting).await {
+        Ok(None) => {}
+        Ok(Some((code, reason))) => return (End::Close(code), reason),
+        Err(()) => return plain(End::Gone),
+    }
     let mut missed_pings = 0;
     let mut seen = ws.get_ref().received;
     loop {
@@ -262,8 +353,10 @@ where
 
         let frame = match next {
             Ok(Some(Ok(frame))) => frame,
-            Ok(Some(Err(error))) => return close_code(&error).map_or(End::Gone, End::Close),
-            Ok(None) => return End::Gone,
+            Ok(Some(Err(error))) => {
+                return plain(close_code(&error).map_or(End::Gone, End::Close));
+            }
+            Ok(None) => return plain(End::Gone),
             // No message, but a part of one: the peer is alive
             Err(_) if !silent => {
                 missed_pings = 0;
@@ -272,14 +365,14 @@ where
             Err(_) => {
                 missed_pings += 1;
                 if missed_pings > MAX_MISSED_PINGS {
-                    return End::Close(CLOSE_GOING_AWAY);
+                    return plain(End::Close(CLOSE_GOING_AWAY));
                 }
                 if ws
                     .send(tungstenite::Message::Ping(Bytes::new()))
                     .await
                     .is_err()
                 {
-                    return End::Gone;
+                    return plain(End::Gone);
                 }
                 continue;
             }
@@ -290,24 +383,22 @@ where
             tungstenite::Message::Text(text) => Message::Text(text),
             tungstenite::Message::Binary(data) => Message::Binary(data),
             tungstenite::Message::Close(frame) => {
-                return End::PeerClosed(frame.map_or(CLOSE_NO_STATUS, |frame| frame.code.into()));
+                let code = frame.map_or(CLOSE_NO_STATUS, |frame| frame.code.into());
+                return plain(End::PeerClosed(code));
             }
             // tungstenite answers a ping itself, before it reads on
             tungstenite::Message::Ping(_)
             | tungstenite::Message::Pong(_)
             | tungstenite::Message::Frame(_) => continue,
         };
-        for reply in app.on_message(message) {
-            let reply = match reply {
-                Message::Text(text) => tungstenite::Message::Text(text),
-                Message::Binary(data) => tungstenite::Message::Binary(data),
-            };
-            if ws.feed(reply).await.is_err() {
-                return End::Gone;
-            }
-        }
-        if ws.flush().await.is_err() {
-            return End::Gone;
+        let reply = match app.on_message(message).await {
+            Ok(reply) => reply,
+            Err(code) => return plain(End::Close(code)),
+        };
+        match deliver(ws, reply).await {
+            Ok(None) => {}
+            Ok(Some((code, reason))) => return (End::Close(code), reason),
+            Err(()) => return plain(End::Gone),
         }
     }
 }
@@ -315,7 +406,7 @@ where
 /// Ends the session: sends the close frame, then closes our side and reads
 /// until the peer has closed its own. A connection closed with unread input
 /// is reset, and a reset can reach the peer before the close frame does.
-async fn finish<S>(ws: &mut WebSocketStream<SessionIo<S>>, end: End)
+async fn finish<S>(ws: &mut WebSocketStream<SessionIo<S>>, end: End, reason: String)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -323,7 +414,7 @@ where
         End::Gone => return,
         End::Close(code) => Some(CloseFrame {
             code: code.into(),
-            reason: Utf8Bytes::default(),
+            reason: reason.into(),
         }),
         // tungstenite has the answer to the peer's close frame ready
         End::PeerClosed(_) => None,
@@ -517,14 +608,16 @@ mod tests {
     }
 
     #[test]
-    fn echo_answers_with_the_message() {
-        let mut app = App::Echo;
+    fn the_test_application_answers_with_the_message() {
+        let answer = |message: Message| {
+            let mut app = App::Echo;
+            let reply = futures_util::FutureExt::now_or_never(app.on_message(message));
+            reply.unwrap().ok().unwrap().messages
+        };
         let text = Message::Text("hello".into());
-        assert_eq!(app.on_message(text.clone()), [text]);
+        assert_eq!(answer(text.clone()), [text]);
         let binary = Message::Binary(Bytes::from_static(&[0, 0xFF, 0x80]));
-        assert_eq!(app.on_message(binary.clone()), [binary]);
-        let empty = Message::Binary(Bytes::new());
-        assert_eq!(app.on_message(empty.clone()), [empty]);
+        assert_eq!(answer(binary.clone()), [binary]);
     }
 
     #[test]
@@ -565,7 +658,7 @@ mod tests {
     fn connect(buffer: usize) -> Client {
         let (io, server) = tokio::io::duplex(buffer);
         let (stop, stopping) = watch::channel(false);
-        let session = tokio::spawn(session(server, App::Echo, stopping));
+        let session = tokio::spawn(session(server, App::Echo, Reply::default(), stopping));
         Client { io, stop, session }
     }
 
@@ -781,7 +874,7 @@ mod tests {
     async fn session_started_during_shutdown_closes_at_once() {
         let (io, server) = tokio::io::duplex(1 << 16);
         let (stop, stopping) = watch::channel(true);
-        let session = tokio::spawn(session(server, App::Echo, stopping));
+        let session = tokio::spawn(session(server, App::Echo, Reply::default(), stopping));
         let client = Client { io, stop, session };
         assert_eq!(client.closed_with(1001).await, End::Close(1001));
     }

@@ -239,6 +239,83 @@ request that created the oldest block of that size. If the growth is in memory
 the mod grew itself, it gives the number of pages instead. With
 `mod_leak_action = recycle` the instance is replaced. With `warn` it is only logged.
 
+## WebSocket
+
+The kernel has the WebSocket transport: the handshake, frames, pings, the close
+handshake and the limits. What the messages mean is up to a mod. A connection
+opened under a `ws_route` belongs to that mod:
+
+```
+enable_websocket = true
+mod = chat mods/chat.wasm
+mod_allow = chat ws
+ws_route = /chat chat
+```
+
+The same prefix may also have a `mod_route`: upgrade requests become
+connections, other requests stay requests. An upgrade request that no
+`ws_route` covers is handled as an ordinary request. The kernel only opens
+connections from the site's own origin.
+
+The mod gets events:
+
+| Export | When | Returns |
+|---|---|---|
+| `carbon_on_ws_open()` (optional) | before the connection is opened | 0 accept, 1 refuse |
+| `carbon_on_ws_message(kind)` | for each complete message; kind 1 text, 2 binary | 0 keep open, 1 close |
+| `carbon_on_ws_close()` (optional) | after the connection has ended | ignored |
+
+During an event the request functions describe the request that opened the
+connection (path, query, headers, client address), and the request body is the
+message. A refused connection gets the response the mod built in
+`carbon_on_ws_open`, with status 403 if it set none. When it accepts, headers it
+set go into the handshake response; of the `Sec-WebSocket-*` headers only
+`Sec-WebSocket-Protocol` is the mod's to set.
+
+`ws_send` queues a message for the connection of the current event. The
+messages are sent when the event returns. `ws_close` closes the connection
+after them. Messages may also be queued in `carbon_on_ws_open`: they are sent
+first. One event may queue 256 messages and `mod_max_response` bytes. A message
+from the client may have `mod_max_body` bytes, and never more than 1 MiB; a
+larger one closes the connection with code 1009.
+
+**Any free instance takes an event.** An instance does not belong to a
+connection, and two events of one connection may run in different instances.
+Do not keep what belongs to a connection in statics. `ws_conn_id` gives a
+number that is the same in all events of a connection and different for every
+connection. Events of one connection run one after the other.
+
+Every event runs under the limits of a request: `mod_cpu_ms`, the memory limit,
+the instance pool and the buffer budget. If an event fails, the connection is
+closed:
+
+| Event | Close code |
+|---|---|
+| Trap, CPU limit, unknown return value | 1011 |
+| Mod switched off, all instances busy, `mod_buffer_limit` reached | 1013 |
+| Message larger than `mod_max_body` | 1009 |
+
+In Rust:
+
+```rust
+use carbon_mod::{Message, Next, Reply, Request, Response, Socket};
+
+carbon_mod::carbon_mod!(serve);
+carbon_mod::carbon_ws!(on_message);
+
+fn serve(_: &Request, _: &mut Response) -> Reply {
+    Reply::Decline
+}
+
+fn on_message(_: &Request, socket: &mut Socket, message: Message) -> Next {
+    let _ = socket.send(&message);
+    Next::Continue
+}
+```
+
+`carbon_ws!(on_message, open = f, close = g)` adds the two optional handlers.
+`mods/ws_echo` is this example as a complete mod.
+
 ## CPU limit
 
 `mod_cpu_ms` is the time one request may run. A running mod is paused every
@@ -272,12 +349,13 @@ is back at 5 s.
 
 ## Capabilities
 
-`log` and `resp_file` must be granted with `mod_allow`:
+Some functions must be granted with `mod_allow`:
 
 | Capability | Function |
 |---|---|
 | `log` | `log` |
 | `static` | `resp_file` |
+| `ws` | `ws_send`, `ws_close`, `ws_conn_id`; needed for a `ws_route` |
 
 ```
 mod_allow = hello log,static
@@ -321,6 +399,9 @@ C names have the prefix `carbon_`.
 | `time_ms()` | milliseconds since the Unix epoch (`i64`) | |
 | `random(buf, len)` | 0; -3 if `len` is over 4096; -4 if no random bytes | |
 | `log(level, ptr, len)` | 0; level 1 error, 2 warn, 3 info, 4 debug, 5 trace; -4 bad level; -3 too many lines | `log` |
+| `ws_send(kind, ptr, len)` | 0; kind 1 text, 2 binary; -3 too many or too much; -4 outside a WebSocket event, unknown kind, or text that is not UTF-8 | `ws` |
+| `ws_close(code, ptr, len)` | 0; -3 reason over 123 bytes; -4 outside a WebSocket event, a code other than 1000 to 1003, 1007 to 1011 or 3000 to 4999, or a reason that is not UTF-8 | `ws` |
+| `ws_conn_id()` | number of the connection (`i64`); 0 outside a WebSocket event | `ws` |
 
 All copy and write functions return -1 for a buffer outside the memory.
 
@@ -368,6 +449,7 @@ refused at startup.
 |---|---|---|
 | `mod` | `<name> <file.wasm>`. The name is 1 to 32 of `a-z 0-9 _ -` | |
 | `mod_route` | `<prefix> <name>`. The prefix starts with `/` | |
+| `ws_route` | `<prefix> <name>`. WebSocket connections under the prefix; the mod needs `ws` | |
 | `mod_allow` | `<name> <capability>[,<capability>]` | none |
 | `mod_memory_limit` | size, 64K to 4G | 16M |
 | `mod_cpu_ms` | 1 to 60000 | 50 |

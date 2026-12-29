@@ -10,10 +10,12 @@ need one of them are skipped without it. Each check prints PASS/FAIL; the
 exit status is non-zero if any check failed.
 """
 import argparse
+import base64
 import http.client
 import itertools
 import os
 import socket
+import struct
 import sys
 import threading
 import time
@@ -641,10 +643,252 @@ def test_file():
               refused and b"TOPSECRET" not in a.body and b"root:" not in a.body, a)
 
 
+# --- WebSocket ---------------------------------------------------------------
+class WS:
+    """A WebSocket client: the handshake, masked frames out, frames in."""
+
+    def __init__(self, path, extra=""):
+        self.source = next_source()
+        self.s = socket.create_connection((HOST, PORT), timeout=TIMEOUT,
+                                          source_address=self.source)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall((f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nUpgrade: websocket\r\n"
+                        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                        f"Sec-WebSocket-Version: 13\r\n{extra}\r\n").encode())
+        self.buffer = b""
+        while b"\r\n\r\n" not in self.buffer:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                break
+            self.buffer += chunk
+        head, _, self.buffer = self.buffer.partition(b"\r\n\r\n")
+        lines = head.decode(errors="replace").split("\r\n")
+        self.status = int(lines[0].split()[1]) if lines[0] else -1
+        self.headers = {}
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            self.headers.setdefault(name.strip().lower(), value.strip())
+
+    def body(self):
+        """The rest of a refused handshake's response."""
+        length = int(self.headers.get("content-length", 0))
+        while len(self.buffer) < length:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                break
+            self.buffer += chunk
+        return self.buffer
+
+    def send(self, payload, opcode=None):
+        if opcode is None:
+            opcode = 1 if isinstance(payload, str) else 2
+        if isinstance(payload, str):
+            payload = payload.encode()
+        mask = os.urandom(4)
+        n = len(payload)
+        if n < 126:
+            head = bytes([0x80 | opcode, 0x80 | n])
+        elif n < 65536:
+            head = bytes([0x80 | opcode, 0x80 | 126]) + struct.pack(">H", n)
+        else:
+            head = bytes([0x80 | opcode, 0x80 | 127]) + struct.pack(">Q", n)
+        self.s.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def _need(self, n):
+        while len(self.buffer) < n:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise EOFError
+            self.buffer += chunk
+
+    def recv(self, timeout=5.0):
+        """The next frame as (opcode, payload); text is decoded, a close frame
+        gives ("close", code, reason). None when the connection ended."""
+        self.s.settimeout(timeout)
+        try:
+            self._need(2)
+            opcode, n = self.buffer[0] & 0x0F, self.buffer[1] & 0x7F
+            offset = 2
+            if n == 126:
+                self._need(4)
+                n, offset = struct.unpack(">H", self.buffer[2:4])[0], 4
+            elif n == 127:
+                self._need(10)
+                n, offset = struct.unpack(">Q", self.buffer[2:10])[0], 10
+            self._need(offset + n)
+        except (EOFError, OSError):
+            return None
+        payload, self.buffer = self.buffer[offset:offset + n], self.buffer[offset + n:]
+        if opcode == 8:
+            code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else None
+            return ("close", code, payload[2:].decode(errors="replace"))
+        return (opcode, payload.decode(errors="replace") if opcode == 1 else payload)
+
+    def ask(self, text):
+        self.send(text)
+        return self.recv()
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+def test_ws():
+    a = WS("/ws")
+    check("ws: a connection on a ws_route is opened", a.status == 101
+          and a.headers.get("upgrade", "").lower() == "websocket", f"{a.status} {a.headers}")
+    check("ws: a text message reaches the mod, its answer comes back",
+          a.ask("hi") == (1, "you said hi"))
+    a.send(bytes([1, 2, 3, 250]))
+    check("ws: a binary message reaches the mod as binary", a.recv() == (2, bytes([250, 3, 2, 1])))
+    info = a.ask("info")
+    text = info[1] if info else ""
+    check("ws: an event sees the request that opened the connection",
+          f"path=/ws query= ip={a.source[0] if a.source else '127.0.0.1'} " in text
+          and f"host={HOST}:{PORT}" in text, info)
+    a.send("three")
+    got = [a.recv(), a.recv(), a.recv()]
+    check("ws: several messages from one event arrive in order",
+          got == [(1, "part 1"), (1, "part 2"), (1, "part 3")], got)
+
+    b = WS("/ws/room?x=1")
+    first, again, other = a.ask("id"), a.ask("id"), b.ask("id")
+    check("ws: a connection keeps its number, another one has its own",
+          first == again and first != other and first and first[1].startswith("id=")
+          and other and other[1].startswith("id="), (first, again, other))
+    info = b.ask("info")
+    check("ws: the route covers paths below it, with their query",
+          info is not None and "path=/ws/room query=x=1 " in info[1], info)
+
+    got = [a.ask("close"), a.recv(), a.recv()]
+    check("ws: ws_close sends what is queued, then closes with the mod's code and reason",
+          got == [(1, "last words"), ("close", 4001, "bye"), None], got)
+    got = [b.ask("stop"), b.recv()]
+    check("ws: returning 1 closes the connection normally",
+          got == [(1, "stopping"), ("close", 1000, "")], got)
+    a.close()
+    b.close()
+
+    # The mod decides who may connect
+    a = WS("/ws?refuse")
+    check("ws: a refused connection gets 403", a.status == 403, a.status)
+    a.close()
+    a = WS("/ws?refuse401")
+    check("ws: the mod's own refusal: status, header and body",
+          a.status == 401 and a.headers.get("www-authenticate") == "Bearer"
+          and a.body() == b"no token\n", f"{a.status} {a.headers}")
+    a.close()
+    a = WS("/ws?greet")
+    got = [a.recv(), a.recv()]
+    check("ws: messages queued while opening arrive first",
+          a.status == 101 and got[0] and got[0][0] == 1 and got[0][1].startswith("hello ")
+          and got[1] == (2, bytes([1, 2, 3])), got)
+    a.close()
+    a = WS("/ws?proto", "Sec-WebSocket-Protocol: chat.v1, chat.v2\r\n")
+    check("ws: the mod picks the subprotocol and adds headers to the handshake",
+          a.status == 101 and a.headers.get("sec-websocket-protocol") == "chat.v2"
+          and a.headers.get("x-opened-by") == "t_ws", a.headers)
+    check("ws: the handshake itself stays the kernel's",
+          a.headers.get("sec-websocket-accept") not in (None, "forged")
+          and "sec-websocket-extensions" not in a.headers, a.headers)
+    check("ws: ... and the connection works", a.ask("x") == (1, "you said x"))
+    a.close()
+    a = WS("/ws?bye")
+    got = [a.recv(), a.recv()]
+    check("ws: a mod may close a connection as it opens",
+          a.status == 101 and got == [(1, "closing at once"), ("close", 4000, "not today")], got)
+    a.close()
+
+    # What a mod cannot do with a connection
+    a = WS("/ws")
+    report = a.ask("codes")
+    fields = dict(pair.split("=") for pair in report[1].split()) if report else {}
+    codes = {k: v for k, v in fields.items() if k.lstrip("-").isdigit()}
+    check("ws: close codes that are not an application's are refused (-4)",
+          len(codes) == 10 and set(codes.values()) == {"-4"}, codes)
+    check("ws: long or broken reasons, broken text, unknown kinds and bad pointers are refused",
+          {k: fields.get(k) for k in ("long", "not_utf8", "bad_text", "bad_kind", "bad_ptr")}
+          == {"long": "-3", "not_utf8": "-4", "bad_text": "-4", "bad_kind": "-4",
+              "bad_ptr": "-1"}, fields)
+    check("ws: ... and the connection is still open", a.ask("ok") == (1, "you said ok"))
+    a.send("count")
+    count = 0
+    while (frame := a.recv(timeout=1.0)) == (1, "m"):
+        count += 1
+    check("ws: 256 messages per event, no more", count == 256 and frame is None, (count, frame))
+    a.send("bytes")
+    sizes = []
+    while (frame := a.recv(timeout=1.0)) is not None:
+        sizes.append(len(frame[1]))
+    check("ws: mod_max_response (64K here) bounds what one event sends",
+          sizes == [16384] * 4, sizes)
+    a.send(b"x" * (MAX_BODY + 1))
+    check("ws: a message larger than mod_max_body closes with 1009",
+          a.recv() == ("close", 1009, ""))
+    a.close()
+
+    a = WS("/ws")
+    start = time.monotonic()
+    got = a.ask("spin")
+    took = time.monotonic() - start
+    check("ws: an endless loop in an event closes the connection with 1011",
+          got == ("close", 1011, "") and took < 2, f"{got} after {took:.2f} s")
+    a.close()
+    a = WS("/ws")
+    check("ws: a crash in an event closes the connection with 1011",
+          a.ask("trap") == ("close", 1011, ""))
+    a.close()
+    a = WS("/ws?trap")
+    check("ws: a crash while opening answers 500", a.status == 500, a.status)
+    a.close()
+    a = WS("/ws")
+    check("ws: the mod serves new connections after that",
+          a.status == 101 and a.ask("still there") == (1, "you said still there"))
+    a.close()
+
+    # Requests and upgrades that are not WebSocket events
+    a = get("/ws")
+    check("ws: a plain request on the same prefix is an ordinary request; "
+          "it has no connection to send to",
+          a.status == 200 and a.body.startswith(b"plain request /ws\n")
+          and a.fields() == {"ws_send": "-4", "ws_close": "-4", "ws_conn_id": "0"}, a)
+    a = WS("/echo")
+    check("ws: an upgrade request outside every ws_route is an ordinary request",
+          a.status == 200 and "upgrade" not in a.headers, f"{a.status} {a.headers}")
+    a.close()
+
+    # The echo mod, which replaced the kernel's own echo
+    a = WS("/wsecho")
+    big = "é" * 20000
+    got = [a.ask("hello"), a.ask(big)]
+    a.send(bytes(range(256)))
+    got.append(a.recv())
+    check("ws_echo: text, large text and binary come back unchanged",
+          got == [(1, "hello"), (1, big), (2, bytes(range(256)))],
+          [(g[0], len(g[1])) if g else g for g in got])
+    a.send(b"", opcode=9)
+    check("ws_echo: the kernel answers a ping itself", a.recv() == (10, b""))
+    a.send(struct.pack(">H", 1000), opcode=8)
+    check("ws_echo: the kernel answers a close", a.recv() == ("close", 1000, ""))
+    a.close()
+
+    if ARGS.log:
+        check("ws: the message limit was seen by the mod",
+              log_has("[ws] says: accepted 256 messages"))
+        check("ws: the byte limit was seen by the mod", log_has("[ws] says: accepted 4 chunks"))
+        check("ws: the CPU limit is logged", log_has("[ws] stopped", "mod_cpu_ms"))
+        check("ws: the crash is logged", log_has("[ws] crashed"))
+        ended = [line for line in log_lines() if "[ws] says: connection " in line]
+        check("ws: the mod is told when a connection has ended",
+              len(ended) >= 8 and any("on /ws/room ended" in line for line in ended), len(ended))
+
+
 def main():
     start = time.monotonic()
     first = started() if ARGS.pid else None
-    for test in (test_headers, test_echo, test_buffers, test_trap, test_breaker, test_badret, test_spin,
+    for test in (test_headers, test_echo, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
         try:

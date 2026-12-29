@@ -18,6 +18,7 @@ pub enum Target {
 pub struct RouteTable {
     proxy_routes: Vec<ProxyRoute>,
     mod_routes: Vec<ModRoute>,
+    ws_routes: Vec<ModRoute>,
 }
 
 /// Whether a route prefix covers a path: "/api" covers "/api" and "/api/x",
@@ -34,6 +35,7 @@ impl RouteTable {
         RouteTable {
             proxy_routes: config.proxy_routes.clone(),
             mod_routes: config.mod_routes.clone(),
+            ws_routes: config.ws_routes.clone(),
         }
     }
 
@@ -42,6 +44,22 @@ impl RouteTable {
             .iter()
             .filter(|route| covers(&route.prefix, path))
             .max_by_key(|route| route.prefix.len())
+    }
+
+    /// The mod that gets a WebSocket connection opened on this path, if a
+    /// `ws_route` covers it. The longest prefix wins.
+    pub fn resolve_ws(&self, path: &str) -> Option<usize> {
+        let find = |path: &str| {
+            self.ws_routes
+                .iter()
+                .filter(|route| covers(&route.prefix, path))
+                .max_by_key(|route| route.prefix.len())
+                .map(|route| route.module)
+        };
+        if self.ws_routes.is_empty() {
+            return None;
+        }
+        find(path).or_else(|| sanitize_url(path).and_then(|clean| find(&clean)))
     }
 
     /// The route with the longest prefix wins, whatever kind it is. Two

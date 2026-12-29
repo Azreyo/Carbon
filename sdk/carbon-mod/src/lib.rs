@@ -54,6 +54,9 @@ pub mod sys {
         pub fn mem_realloc(ptr: *mut u8, size: usize) -> *mut u8;
         pub fn time_ms() -> i64;
         pub fn random(buf: *mut u8, len: usize) -> i32;
+        pub fn ws_send(kind: i32, ptr: *const u8, len: usize) -> i32;
+        pub fn ws_close(code: i32, ptr: *const u8, len: usize) -> i32;
+        pub fn ws_conn_id() -> i64;
         pub fn log(level: i32, ptr: *const u8, len: usize) -> i32;
     }
 
@@ -327,6 +330,107 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
 
+/// A WebSocket message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+/// The WebSocket connection of the event being handled. Needs the `ws`
+/// capability and a `ws_route` to the mod.
+///
+/// Any free instance of the mod gets an event, so do not keep what belongs
+/// to a connection in statics: tell connections apart by [`Socket::id`].
+pub struct Socket {
+    _private: (),
+}
+
+impl Socket {
+    /// A number for the connection, the same in all its events.
+    pub fn id(&self) -> i64 {
+        unsafe { sys::ws_conn_id() }
+    }
+
+    /// Queues a text message. It is sent when the handler returns.
+    pub fn send_text(&mut self, text: &str) -> Result<(), Error> {
+        check(unsafe { sys::ws_send(1, text.as_ptr(), text.len()) })
+    }
+
+    /// Queues a binary message. It is sent when the handler returns.
+    pub fn send_binary(&mut self, data: &[u8]) -> Result<(), Error> {
+        check(unsafe { sys::ws_send(2, data.as_ptr(), data.len()) })
+    }
+
+    pub fn send(&mut self, message: &Message) -> Result<(), Error> {
+        match message {
+            Message::Text(text) => self.send_text(text),
+            Message::Binary(data) => self.send_binary(data),
+        }
+    }
+
+    /// Closes the connection after the queued messages, with a code (1000
+    /// for a normal end, 3000 to 4999 for the application's own) and a
+    /// reason of at most 123 bytes.
+    pub fn close(&mut self, code: u16, reason: &str) -> Result<(), Error> {
+        check(unsafe { sys::ws_close(code as i32, reason.as_ptr(), reason.len()) })
+    }
+}
+
+/// What the handler of a new WebSocket connection tells the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Open the connection. Headers set on the response go into the
+    /// handshake (`Sec-WebSocket-Protocol` to pick a subprotocol).
+    Accept,
+    /// Answer with the response instead; 403 if no status was set.
+    Refuse,
+}
+
+/// What a WebSocket message handler tells the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Keep the connection open.
+    Continue,
+    /// Send what is queued, then close the connection.
+    Close,
+}
+
+#[doc(hidden)]
+pub fn __ws_open(handler: fn(&Request, &mut Response, &mut Socket) -> Admit) -> i32 {
+    let request = Request { _private: () };
+    let mut response = Response { _private: () };
+    match handler(&request, &mut response, &mut Socket { _private: () }) {
+        Admit::Accept => 0,
+        Admit::Refuse => 1,
+    }
+}
+
+#[doc(hidden)]
+pub fn __ws_message(kind: i32, handler: fn(&Request, &mut Socket, Message) -> Next) -> i32 {
+    let request = Request { _private: () };
+    // During an event the request body is the message
+    let payload = request.body();
+    let message = match kind {
+        1 => match String::from_utf8(payload) {
+            Ok(text) => Message::Text(text),
+            // The kernel only passes valid UTF-8 as text
+            Err(error) => Message::Binary(error.into_bytes()),
+        },
+        _ => Message::Binary(payload),
+    };
+    match handler(&request, &mut Socket { _private: () }, message) {
+        Next::Continue => 0,
+        Next::Close => 1,
+    }
+}
+
+#[doc(hidden)]
+pub fn __ws_close(handler: fn(&Request, &Socket)) -> i32 {
+    handler(&Request { _private: () }, &Socket { _private: () });
+    0
+}
+
 #[doc(hidden)]
 pub fn __serve(handler: fn(&Request, &mut Response) -> Reply) -> i32 {
     match handler(&Request { _private: () }, &mut Response { _private: () }) {
@@ -360,6 +464,47 @@ macro_rules! carbon_mod {
         pub extern "C" fn carbon_init() -> i32 {
             $init();
             0
+        }
+    };
+}
+
+/// Declares the mod's WebSocket handlers, next to [`carbon_mod!`].
+///
+/// `carbon_ws!(on_message)` exports a handler
+/// `fn(&Request, &mut Socket, Message) -> Next` for every message.
+/// `open = f` adds `fn(&Request, &mut Response, &mut Socket) -> Admit`, asked
+/// before a connection is opened; `close = g` adds `fn(&Request, &Socket)`,
+/// told when one has ended. Both may be given, `open` first.
+#[macro_export]
+macro_rules! carbon_ws {
+    ($handler:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn carbon_on_ws_message(kind: i32) -> i32 {
+            $crate::__ws_message(kind, $handler)
+        }
+    };
+    ($handler:path, open = $open:path) => {
+        $crate::carbon_ws!($handler);
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn carbon_on_ws_open() -> i32 {
+            $crate::__ws_open($open)
+        }
+    };
+    ($handler:path, close = $close:path) => {
+        $crate::carbon_ws!($handler);
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn carbon_on_ws_close() -> i32 {
+            $crate::__ws_close($close)
+        }
+    };
+    ($handler:path, open = $open:path, close = $close:path) => {
+        $crate::carbon_ws!($handler, open = $open);
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn carbon_on_ws_close() -> i32 {
+            $crate::__ws_close($close)
         }
     };
 }

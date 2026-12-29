@@ -41,6 +41,12 @@ ssl_key_path = ssl/key.pem
 proxy_pass = /proxy/ http://127.0.0.1:$BACKEND_PORT/
 EOF
 
+# More configuration for the server under test, such as the mod that answers
+# WebSocket messages in the Rust kernel (see tests/rust_tests.sh)
+if [ -n "${CARBON_EXTRA_CONF:-}" ]; then
+    cat "$CARBON_EXTRA_CONF" >> "$RUN_DIR/server.conf"
+fi
+
 cd "$RUN_DIR"
 python3 "$ROOT/tests/proxy_backend.py" "$BACKEND_PORT" > backend.out 2>&1 &
 BACKEND_PID=$!

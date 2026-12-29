@@ -37,6 +37,24 @@
 //!                                   a URL path starting with '/'. A status the mod set applies
 //!                                   to the file unless it is one without a body (204, 205,
 //!                                   206, 304)
+//!   ws_send(kind, ptr, len)         [ws]     queues a message for the connection of the current
+//!                                   WebSocket event: kind 1 text (UTF-8), 2 binary. Sent when
+//!                                   the event returns; up to 256 messages and mod_max_response
+//!                                   bytes per event
+//!   ws_close(code, ptr, len)        [ws]     closes the connection after the queued messages,
+//!                                   with a code (1000..=1003, 1007..=1011, 3000..=4999) and a
+//!                                   reason of at most 123 bytes
+//!   ws_conn_id() -> i64             [ws]     a number for the connection, the same in all its
+//!                                   events; 0 outside a WebSocket event
+//!
+//! WebSocket connections on a `ws_route` reach the mod as events. Any free
+//! instance takes an event, so what an instance remembers is not tied to a
+//! connection. During an event the request functions describe the request
+//! that opened the connection, and the body is the message.
+//!   carbon_on_ws_open() -> i32      optional; 0 accepts the connection, 1 refuses it with the
+//!                                   response the mod built (403 if it set no status)
+//!   carbon_on_ws_message(kind) -> i32   0 keeps the connection, 1 closes it
+//!   carbon_on_ws_close() -> i32     optional; the connection is gone, nothing can be sent
 //!
 //! A mod exports `memory`, `carbon_abi_version() -> i32` (returns 1),
 //! `carbon_on_request() -> i32` (0 = the response is ready, 1 = decline: the
@@ -79,12 +97,21 @@ const LOG_LINES_PER_REQUEST: u32 = 32;
 const MAX_LOG_LINE: usize = 1024;
 const MAX_RANDOM: usize = 4096;
 const MAX_TABLE_ELEMENTS: usize = 20_000;
+/// Messages a mod may queue in one WebSocket event.
+const MAX_WS_MESSAGES: usize = 256;
+/// Longest reason of a close frame (the frame's 125 bytes less the code).
+const MAX_CLOSE_REASON: usize = 123;
+
+/// WebSocket message kinds, as `carbon_on_ws_message` and `ws_send` use them.
+pub const WS_TEXT: i32 = 1;
+pub const WS_BINARY: i32 = 2;
 
 /// What the kernel lets a mod do beyond answering requests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
     pub log: bool,
     pub static_files: bool,
+    pub ws: bool,
 }
 
 impl Caps {
@@ -95,6 +122,7 @@ impl Caps {
             match name.as_str() {
                 "log" => caps.log = true,
                 "static" => caps.static_files = true,
+                "ws" => caps.ws = true,
                 other => return Err(format!("unknown capability '{other}'")),
             }
         }
@@ -102,17 +130,26 @@ impl Caps {
     }
 }
 
-/// The request a mod is answering.
-pub struct ModRequest {
+/// What a request says about itself, without its body. Shared between the
+/// events of a WebSocket connection.
+pub struct RequestHead {
     pub method: String,
     pub path: String,
     pub query: String,
     pub headers: HeaderMap,
-    pub body: Bytes,
     pub client_ip: String,
+}
+
+/// The request a mod is answering, or the WebSocket event it is handling.
+pub struct ModRequest {
+    pub head: Arc<RequestHead>,
+    /// The request body, or the message of a WebSocket event.
+    pub body: Bytes,
     /// The share of the mod's buffer budget the body takes; given back when
     /// the request is dropped.
     pub held: Option<Held>,
+    /// The connection's number if this is a WebSocket event.
+    pub ws: Option<i64>,
 }
 
 /// The response a mod has put together so far.
@@ -123,6 +160,11 @@ pub struct ResponseDraft {
     header_bytes: usize,
     pub body: Vec<u8>,
     pub file: Option<String>,
+    /// Messages for the WebSocket connection of the event: (kind, payload).
+    pub ws: Vec<(i32, Vec<u8>)>,
+    pub ws_bytes: usize,
+    /// Close the WebSocket connection with this code and reason.
+    pub ws_close: Option<(u16, String)>,
 }
 
 /// The CPU budget of a running call, counted in real time: the time between
@@ -323,14 +365,14 @@ fn copy_out(data: &mut [u8], buf: i32, cap: i32, value: &[u8]) -> i32 {
     i32::try_from(value.len()).unwrap_or(i32::MAX)
 }
 
-fn request_text(mut caller: Call<'_>, buf: i32, cap: i32, pick: fn(&ModRequest) -> &str) -> i32 {
+fn request_text(mut caller: Call<'_>, buf: i32, cap: i32, pick: fn(&RequestHead) -> &str) -> i32 {
     let Some((data, state)) = parts(&mut caller) else {
         return E_FAULT;
     };
     let Some(request) = &state.request else {
         return E_NOT_FOUND;
     };
-    copy_out(data, buf, cap, pick(request).as_bytes())
+    copy_out(data, buf, cap, pick(&request.head).as_bytes())
 }
 
 /// Headers a mod may not set: the kernel owns framing, the connection and
@@ -409,7 +451,7 @@ pub fn link(linker: &mut Linker<ModState>, caps: Caps) -> wasmtime::Result<()> {
             let Ok(name) = HeaderName::from_bytes(name) else {
                 return E_INVALID;
             };
-            match request.headers.get(&name) {
+            match request.head.headers.get(&name) {
                 Some(value) => copy_out(data, buf, cap, value.as_bytes()),
                 None => E_NOT_FOUND,
             }
@@ -606,6 +648,75 @@ pub fn link(linker: &mut Linker<ModState>, caps: Caps) -> wasmtime::Result<()> {
                 0
             },
         )?;
+    }
+    if caps.ws {
+        linker.func_wrap(
+            m,
+            "ws_send",
+            |mut caller: Call<'_>, kind: i32, ptr: i32, len: i32| {
+                let Some((data, state)) = parts(&mut caller) else {
+                    return E_FAULT;
+                };
+                let Some(payload) = read(data, ptr, len) else {
+                    return E_FAULT;
+                };
+                // Only an event of a connection has somewhere to send to
+                if state.request.as_ref().is_none_or(|r| r.ws.is_none()) {
+                    return E_INVALID;
+                }
+                let valid = match kind {
+                    WS_TEXT => std::str::from_utf8(payload).is_ok(),
+                    WS_BINARY => true,
+                    _ => false,
+                };
+                if !valid {
+                    return E_INVALID;
+                }
+                let draft = &mut state.response;
+                if draft.ws.len() >= MAX_WS_MESSAGES
+                    || draft.ws_bytes + payload.len() > state.max_response
+                {
+                    return E_LIMIT;
+                }
+                draft.ws_bytes += payload.len();
+                draft.ws.push((kind, payload.to_vec()));
+                0
+            },
+        )?;
+        linker.func_wrap(
+            m,
+            "ws_close",
+            |mut caller: Call<'_>, code: i32, ptr: i32, len: i32| {
+                let Some((data, state)) = parts(&mut caller) else {
+                    return E_FAULT;
+                };
+                let Some(reason) = read(data, ptr, len) else {
+                    return E_FAULT;
+                };
+                if state.request.as_ref().is_none_or(|r| r.ws.is_none()) {
+                    return E_INVALID;
+                }
+                if reason.len() > MAX_CLOSE_REASON {
+                    return E_LIMIT;
+                }
+                // The codes an application may send (RFC 6455, section 7.4)
+                let code = match u16::try_from(code) {
+                    Ok(code @ (1000..=1003 | 1007..=1011 | 3000..=4999)) => code,
+                    _ => return E_INVALID,
+                };
+                match std::str::from_utf8(reason) {
+                    Ok(reason) => {
+                        state.response.ws_close = Some((code, reason.to_owned()));
+                        0
+                    }
+                    Err(_) => E_INVALID,
+                }
+            },
+        )?;
+        linker.func_wrap(m, "ws_conn_id", |caller: Call<'_>| -> i64 {
+            let request = caller.data().request.as_ref();
+            request.and_then(|request| request.ws).unwrap_or(0)
+        })?;
     }
     if caps.static_files {
         linker.func_wrap(

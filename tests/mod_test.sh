@@ -80,6 +80,15 @@ CONF
     echo "enable_http2 = false"
     echo "mod_cpu_ms = 50"
     echo "mod_max_body = 64K"
+    echo "enable_websocket = true"
+    # WebSocket connections under /ws are events of the mod, requests are requests
+    mod ws t_ws
+    echo "mod_allow = ws ws,log"
+    echo "ws_route = /ws ws"
+    echo "mod_max_response = ws 64K"
+    mod wsecho ws_echo
+    echo "mod_allow = wsecho ws"
+    echo "ws_route = /wsecho wsecho"
     mod headers headers /site
     mod echo t_echo
     mod trap t_trap
@@ -177,9 +186,9 @@ python3 "$ROOT/tests/mod_test.py" 127.0.0.1 "$PORT" --log "$RUN_DIR/server.out" 
 stop_and_check "http"
 
 # --- mods that must stop the server from starting ----------------------------
-# refused NAME WASM REASON: the output must name the mod and say why
+# refused NAME WASM REASON [MORE CONFIG]: the output must name the mod and say why
 refused() {
-    { base_config; mod "$1" x /x | sed "s|$WASM/x.wasm|$2|"; } > refused.conf
+    { base_config; mod "$1" x /x | sed "s|$WASM/x.wasm|$2|"; printf '%b' "${4:-}"; } > refused.conf
     timeout 10 "$SERVER" refused.conf > refused.out 2>&1
     local code=$?
     if [ "$code" -ne 0 ] && [ "$code" -ne 124 ] && grep -F "mod '$1'" refused.out | grep -qF "$3"; then
@@ -196,6 +205,10 @@ refused badimport "$WASM/t_badimport.wasm" "imports env::system"
 refused badabi "$WASM/t_badabi.wasm" "mod ABI version 2"
 refused noexport "$WASM/t_noexport.wasm" "does not export the function carbon_on_request"
 refused notwasm "$RUN_DIR/notwasm.wasm" "not a WebAssembly binary"
+refused wsnogrant "$WASM/t_ws.wasm" "imports carbon_v1::ws_send without permission" \
+    "mod_allow = wsnogrant log\n"
+refused wsnohandler "$WASM/t_echo.wasm" "is on a ws_route but does not export carbon_on_ws_message" \
+    "mod_allow = wsnohandler ws\nws_route = /x wsnohandler\n"
 
 # The SDK side of capabilities: a mod that logs nothing must not need the grant
 { base_config; mod plain headers /x; } > plain.conf

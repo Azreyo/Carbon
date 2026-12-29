@@ -15,7 +15,7 @@
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::thread;
@@ -28,9 +28,11 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use wasmtime::{Engine, ExternType, Linker, Module, Store, Trap, TypedFunc, UpdateDeadline};
+use wasmtime::{
+    Engine, ExternType, FuncType, Linker, Module, Store, Trap, TypedFunc, UpdateDeadline, ValType,
+};
 
-use super::api::{self, Caps, ModRequest, ModState, ResponseDraft};
+use super::api::{self, Caps, ModRequest, ModState, RequestHead, ResponseDraft};
 use super::buffers::{Buffers, Held};
 use super::mem::{self, PAGE};
 use super::supervisor::Breaker;
@@ -41,6 +43,7 @@ use crate::http::{
     status_response,
 };
 use crate::logging::Category;
+use crate::services::websocket::{Message, Reply};
 use crate::{log_debug, log_error, log_info, log_warn};
 
 /// Length of a clock tick: how often a running mod is paused, and the unit
@@ -134,16 +137,42 @@ impl Drop for Running<'_> {
 struct Instance {
     store: Store<ModState>,
     on_request: TypedFunc<(), i32>,
+    on_ws_open: Option<TypedFunc<(), i32>>,
+    on_ws_message: Option<TypedFunc<i32, i32>>,
+    on_ws_close: Option<TypedFunc<(), i32>>,
     watcher: Watcher,
     served: u64,
+}
+
+/// What a mod is called for. Each call is one request or one event of a
+/// WebSocket connection, under the same limits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Request,
+    WsOpen,
+    /// A message of this kind (`api::WS_TEXT` or `api::WS_BINARY`).
+    WsMessage(i32),
+    WsClose,
+}
+
+impl Call {
+    fn export(self) -> &'static str {
+        match self {
+            Call::Request => "carbon_on_request",
+            Call::WsOpen => "carbon_on_ws_open",
+            Call::WsMessage(_) => "carbon_on_ws_message",
+            Call::WsClose => "carbon_on_ws_close",
+        }
+    }
 }
 
 /// How a call into a mod ended.
 enum Outcome {
     /// The mod built the response.
     Done(ResponseDraft, Option<Held>),
-    /// The mod passes: the kernel serves the path as a static file.
-    Decline(ResponseDraft),
+    /// The mod returned 1. For a request: the kernel serves the path as a
+    /// static file. For a WebSocket event: the connection is refused or closed.
+    Decline(ResponseDraft, Option<Held>),
     /// The mod failed; the kernel answers with this status.
     Failed(StatusCode),
     /// The mod's answer does not fit in its buffer budget right now.
@@ -161,6 +190,7 @@ struct Mod {
     idle: Mutex<Vec<Instance>>,
     breaker: Mutex<Breaker>,
     clock: Arc<Clock>,
+    exports_ws_close: bool,
     /// `mod_buffer_limit`: kernel memory holding this mod's request and
     /// response bodies.
     buffers: Arc<Buffers>,
@@ -217,6 +247,7 @@ impl Mod {
                 .min(64),
             count => count as usize,
         };
+        let exports_ws_close = module.get_export(Call::WsClose.export()).is_some();
         Ok(Mod {
             name: config.name.as_str().into(),
             module,
@@ -227,6 +258,7 @@ impl Mod {
             idle: Mutex::new(Vec::with_capacity(instances)),
             breaker: Mutex::new(Breaker::default()),
             clock,
+            exports_ws_close,
             buffers: Buffers::new(
                 usize::try_from(config.limits.buffer_limit).unwrap_or(usize::MAX),
                 usize::try_from(config.limits.max_body.max(config.limits.max_response))
@@ -295,12 +327,25 @@ impl Mod {
         let on_request = instance
             .get_typed_func::<(), i32>(&mut store, "carbon_on_request")
             .map_err(|e| reason(&e))?;
+        // The signatures were checked when the module was loaded
+        let on_ws_open = instance
+            .get_typed_func::<(), i32>(&mut store, Call::WsOpen.export())
+            .ok();
+        let on_ws_message = instance
+            .get_typed_func::<i32, i32>(&mut store, Call::WsMessage(0).export())
+            .ok();
+        let on_ws_close = instance
+            .get_typed_func::<(), i32>(&mut store, Call::WsClose.export())
+            .ok();
         // Nothing a mod allocated per request or wrote as a response while
         // starting is kept
         drop(store.data_mut().end());
         Ok(Instance {
             store,
             on_request,
+            on_ws_open,
+            on_ws_message,
+            on_ws_close,
             watcher: Watcher::new(self.watch, Instant::now()),
             served: 0,
         })
@@ -328,6 +373,7 @@ impl Mod {
         slot: OwnedSemaphorePermit,
         request: ModRequest,
         client: IpAddr,
+        call: Call,
     ) -> Outcome {
         let idle = lock(&self.idle).pop();
         let mut instance = match idle {
@@ -347,10 +393,24 @@ impl Mod {
         instance.store.set_epoch_deadline(1);
         let result = {
             let _running = self.clock.run();
-            instance
-                .on_request
-                .call_async(&mut instance.store, ())
-                .await
+            let store = &mut instance.store;
+            match call {
+                Call::Request => instance.on_request.call_async(store, ()).await,
+                Call::WsOpen => match &instance.on_ws_open {
+                    Some(function) => function.call_async(store, ()).await,
+                    None => Ok(api::DONE),
+                },
+                Call::WsMessage(kind) => match &instance.on_ws_message {
+                    Some(function) => function.call_async(store, kind).await,
+                    // Refused at startup for a mod on a ws_route
+                    None => Ok(api::DECLINE),
+                },
+                Call::WsClose => match &instance.on_ws_close {
+                    // Whatever it returns, the connection is gone
+                    Some(function) => function.call_async(store, ()).await.map(|_| api::DONE),
+                    None => Ok(api::DONE),
+                },
+            }
         };
         let mut draft = instance.store.data_mut().end();
 
@@ -359,21 +419,32 @@ impl Mod {
                 if self.keep(&mut instance, refused) {
                     lock(&self.idle).push(instance);
                 }
-                if code == api::DECLINE || draft.file.is_some() {
-                    // The kernel sends a file: a body the mod wrote is not used
+                // A body is sent for a request the mod answered itself and
+                // for a WebSocket connection it refused; otherwise it is dropped
+                let sends_body = match call {
+                    Call::Request => code == api::DONE && draft.file.is_none(),
+                    Call::WsOpen => code == api::DECLINE,
+                    Call::WsMessage(_) | Call::WsClose => false,
+                };
+                if !sends_body {
                     draft.body = Vec::new();
                 }
-                // From here on the body waits for its client outside the
-                // instance, so it has to fit in the mod's buffer budget
-                match self.buffers.hold(client, draft.body.len()) {
-                    Ok(_) if code == api::DECLINE => Outcome::Decline(draft),
+                if call == Call::WsClose {
+                    draft.ws = Vec::new();
+                    draft.ws_bytes = 0;
+                }
+                // From here on the body and the messages wait for their
+                // client outside the instance, so they have to fit in the
+                // mod's buffer budget
+                match self.buffers.hold(client, draft.body.len() + draft.ws_bytes) {
+                    Ok(held) if code == api::DECLINE => Outcome::Decline(draft, held),
                     Ok(held) => Outcome::Done(draft, held),
                     Err(_) => {
                         log_warn!(
                             Category::Mod,
                             "[{}] mod_buffer_limit reached: a response of {} bytes was dropped",
                             self.name,
-                            draft.body.len()
+                            draft.body.len() + draft.ws_bytes
                         );
                         Outcome::Busy
                     }
@@ -385,8 +456,9 @@ impl Mod {
                 self.failed();
                 log_error!(
                     Category::Mod,
-                    "[{}] carbon_on_request returned {}, which means nothing",
+                    "[{}] {} returned {}, which means nothing",
                     self.name,
+                    call.export(),
                     other
                 );
                 Outcome::Failed(StatusCode::INTERNAL_SERVER_ERROR)
@@ -542,6 +614,7 @@ fn check_imports(module: &Module, name: &str, caps: Caps) -> Result<(), String> 
         let needs = match import.name() {
             "log" if !caps.log => "log",
             "resp_file" if !caps.static_files => "static",
+            "ws_send" | "ws_close" | "ws_conn_id" if !caps.ws => "ws",
             _ => continue,
         };
         return Err(format!(
@@ -562,6 +635,25 @@ fn check_exports(module: &Module) -> Result<(), String> {
         match module.get_export(function) {
             Some(ExternType::Func(_)) => {}
             _ => return Err(format!("does not export the function {function}")),
+        }
+    }
+    // The WebSocket handlers are optional, but not their signatures
+    let i32s = |count: usize| std::iter::repeat_n(ValType::I32, count);
+    for (call, params) in [
+        (Call::WsOpen, 0),
+        (Call::WsMessage(0), 1),
+        (Call::WsClose, 0),
+    ] {
+        let expected = FuncType::new(module.engine(), i32s(params), i32s(1));
+        match module.get_export(call.export()) {
+            None => {}
+            Some(ExternType::Func(found)) if FuncType::eq(&found, &expected) => {}
+            Some(_) => {
+                return Err(format!(
+                    "exports {} with the wrong signature",
+                    call.export()
+                ));
+            }
         }
     }
     Ok(())
@@ -623,7 +715,17 @@ impl ModHost {
                  lower mod_instances"
             ));
         }
-        Ok(ModHost { mods })
+        let host = ModHost { mods };
+        for route in &config.ws_routes {
+            if !host.handles_ws(route.module) {
+                return Err(format!(
+                    "mod '{}' is on a ws_route but does not export {}",
+                    config.mods[route.module].name,
+                    Call::WsMessage(0).export()
+                ));
+            }
+        }
+        Ok(host)
     }
 
     /// Answers a request routed to the mod with this index.
@@ -692,24 +794,13 @@ impl ModHost {
             return busy("1", keep_alive);
         };
 
-        let mut headers = parts.headers.clone();
-        // HTTP/2 carries the host in the request target; mods find it in one place
-        if !headers.contains_key(header::HOST)
-            && let Some(authority) = parts.uri.authority()
-            && let Ok(host) = HeaderValue::from_str(authority.as_str())
-        {
-            headers.insert(header::HOST, host);
-        }
         let request = ModRequest {
-            method: parts.method.as_str().to_owned(),
-            path: parts.uri.path().to_owned(),
-            query: parts.uri.query().unwrap_or("").to_owned(),
-            headers,
+            head: request_head(&parts.method, &parts.uri, &parts.headers, conn.ip),
             body,
-            client_ip: conn.ip.to_string(),
             held,
+            ws: None,
         };
-        let call = tokio::spawn(Arc::clone(module).run(slot, request, conn.ip));
+        let call = tokio::spawn(Arc::clone(module).run(slot, request, conn.ip, Call::Request));
         let outcome = call.await.unwrap_or_else(|error| {
             log_error!(
                 Category::Mod,
@@ -735,7 +826,7 @@ impl ModHost {
         match outcome {
             Outcome::Failed(status) => status_response(status, &req, keep_alive, None),
             Outcome::Busy => busy("1", keep_alive),
-            Outcome::Decline(draft) => {
+            Outcome::Decline(draft, _) => {
                 let mut response = serve_declined(kernel, &req).await;
                 blocked(&response, parts.uri.path());
                 apply_headers(response.headers_mut(), draft.headers);
@@ -868,6 +959,193 @@ impl HttpBody for HeldBody {
 
     fn size_hint(&self) -> SizeHint {
         SizeHint::with_exact((self.data.len() - self.sent) as u64)
+    }
+}
+
+/// What a mod is told about the request that it answers or that opened a
+/// WebSocket connection.
+fn request_head(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    client: IpAddr,
+) -> Arc<RequestHead> {
+    let mut headers = headers.clone();
+    // HTTP/2 carries the host in the request target; mods find it in one place
+    if !headers.contains_key(header::HOST)
+        && let Some(authority) = uri.authority()
+        && let Ok(host) = HeaderValue::from_str(authority.as_str())
+    {
+        headers.insert(header::HOST, host);
+    }
+    Arc::new(RequestHead {
+        method: method.as_str().to_owned(),
+        path: uri.path().to_owned(),
+        query: uri.query().unwrap_or("").to_owned(),
+        headers,
+        client_ip: client.to_string(),
+    })
+}
+
+// WebSocket close codes the kernel sends for a mod.
+const CLOSE_NORMAL: u16 = 1000;
+const CLOSE_TOO_BIG: u16 = 1009;
+const CLOSE_MOD_FAILED: u16 = 1011;
+const CLOSE_TRY_LATER: u16 = 1013;
+
+/// A WebSocket connection whose events go to a mod. The connection itself
+/// (frames, pings, the close handshake) stays with the kernel.
+pub struct WsSession {
+    module: Arc<Mod>,
+    head: Arc<RequestHead>,
+    client: IpAddr,
+    /// The connection's number, the same in all its events.
+    id: i64,
+}
+
+/// The mod's answer to a request to open a WebSocket connection.
+pub enum WsOpen {
+    /// The connection is open. The headers go into the handshake response,
+    /// the reply is sent first.
+    Accepted(WsSession, Vec<(HeaderName, HeaderValue)>, Reply),
+    Refused(Response<Body>),
+}
+
+/// Why an event did not reach the mod.
+enum Unserved {
+    /// The mod is switched off, has no free instance or no buffer room.
+    Busy,
+    Failed,
+}
+
+impl Mod {
+    /// Runs one WebSocket event in an instance, under the limits of a request.
+    async fn event(
+        self: &Arc<Self>,
+        session: &WsSession,
+        call: Call,
+        body: Bytes,
+    ) -> Result<Outcome, Unserved> {
+        if !lock(&self.breaker).allows(Instant::now()) {
+            return Err(Unserved::Busy);
+        }
+        let held = self
+            .buffers
+            .hold(session.client, body.len())
+            .map_err(|_| Unserved::Busy)?;
+        let slots = Arc::clone(&self.slots);
+        let Ok(Ok(slot)) = tokio::time::timeout(QUEUE_WAIT, slots.acquire_owned()).await else {
+            log_warn!(Category::Mod, "[{}] all instances are busy", self.name);
+            return Err(Unserved::Busy);
+        };
+        let request = ModRequest {
+            head: Arc::clone(&session.head),
+            body,
+            held,
+            ws: Some(session.id),
+        };
+        let run = Arc::clone(self).run(slot, request, session.client, call);
+        match tokio::spawn(run).await {
+            Ok(Outcome::Busy) => Err(Unserved::Busy),
+            Ok(Outcome::Failed(_)) | Err(_) => Err(Unserved::Failed),
+            Ok(outcome) => Ok(outcome),
+        }
+    }
+}
+
+/// Turns what a mod queued in an event into what the connection sends.
+fn ws_reply(draft: ResponseDraft, held: Option<Held>, closes: bool) -> Reply {
+    let messages = draft.ws.into_iter().filter_map(|(kind, payload)| {
+        let payload = Bytes::from(payload);
+        match kind {
+            // Checked to be UTF-8 when the mod queued it
+            api::WS_TEXT => payload.try_into().ok().map(Message::Text),
+            _ => Some(Message::Binary(payload)),
+        }
+    });
+    Reply {
+        messages: messages.collect(),
+        close: draft
+            .ws_close
+            .or_else(|| closes.then(|| (CLOSE_NORMAL, String::new()))),
+        held,
+    }
+}
+
+impl WsSession {
+    /// The largest message the mod takes (`mod_max_body`).
+    pub fn max_message(&self) -> usize {
+        usize::try_from(self.module.limits.max_body).unwrap_or(usize::MAX)
+    }
+
+    /// Hands a message to the mod. `Err` is the code to close the connection with.
+    pub async fn message(&self, message: Message) -> Result<Reply, u16> {
+        let (kind, body) = match message {
+            Message::Text(text) => (api::WS_TEXT, Bytes::from(text)),
+            Message::Binary(data) => (api::WS_BINARY, data),
+        };
+        if body.len() as u64 > self.module.limits.max_body {
+            return Err(CLOSE_TOO_BIG);
+        }
+        match self.module.event(self, Call::WsMessage(kind), body).await {
+            Ok(Outcome::Done(draft, held)) => Ok(ws_reply(draft, held, false)),
+            Ok(Outcome::Decline(draft, held)) => Ok(ws_reply(draft, held, true)),
+            Err(Unserved::Busy) => Err(CLOSE_TRY_LATER),
+            Ok(_) | Err(Unserved::Failed) => Err(CLOSE_MOD_FAILED),
+        }
+    }
+
+    /// Tells the mod that the connection is gone.
+    pub async fn closed(&self) {
+        if self.module.exports_ws_close {
+            let _ = self.module.event(self, Call::WsClose, Bytes::new()).await;
+        }
+    }
+}
+
+impl ModHost {
+    /// Whether the mod with this index handles WebSocket messages.
+    fn handles_ws(&self, index: usize) -> bool {
+        let module = &self.mods[index].module;
+        module.get_export(Call::WsMessage(0).export()).is_some()
+    }
+
+    /// Asks the mod on a `ws_route` whether a connection may be opened. The
+    /// request has passed the kernel's own handshake checks.
+    pub async fn ws_open<B>(&self, index: usize, request: &Request<B>, conn: &Conn) -> WsOpen {
+        static NEXT_ID: AtomicI64 = AtomicI64::new(1);
+
+        let module = &self.mods[index];
+        let session = WsSession {
+            module: Arc::clone(module),
+            head: request_head(request.method(), request.uri(), request.headers(), conn.ip),
+            client: conn.ip,
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        };
+        let req = RequestInfo::of(request, false);
+        let refuse = |status: StatusCode| {
+            let retry = (status == StatusCode::SERVICE_UNAVAILABLE)
+                .then(|| (header::RETRY_AFTER, HeaderValue::from_static("1")));
+            WsOpen::Refused(status_response(status, &req, false, retry))
+        };
+        match module.event(&session, Call::WsOpen, Bytes::new()).await {
+            Ok(Outcome::Done(draft, held)) => {
+                // The handshake headers belong to the kernel, except the
+                // choice of a subprotocol
+                let mut headers = draft.headers.clone();
+                headers.retain(|(name, _)| {
+                    !name.as_str().starts_with("sec-websocket-")
+                        || name == header::SEC_WEBSOCKET_PROTOCOL
+                });
+                WsOpen::Accepted(session, headers, ws_reply(draft, held, false))
+            }
+            Ok(Outcome::Decline(mut draft, held)) => {
+                draft.status.get_or_insert(StatusCode::FORBIDDEN.as_u16());
+                WsOpen::Refused(respond(draft, held, &req))
+            }
+            Err(Unserved::Busy) => refuse(StatusCode::SERVICE_UNAVAILABLE),
+            Ok(_) | Err(Unserved::Failed) => refuse(StatusCode::INTERNAL_SERVER_ERROR),
+        }
     }
 }
 
