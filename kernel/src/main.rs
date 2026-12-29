@@ -1,8 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use carbon::config;
+use carbon::config::{self, Sandbox};
 use carbon::http::Kernel;
 use carbon::logging::{self, Category};
 use carbon::mods::host::ModHost;
@@ -10,7 +10,7 @@ use carbon::rate_limit::RateLimiter;
 use carbon::route::RouteTable;
 use carbon::services::proxy::Proxy;
 use carbon::services::static_files::StaticFiles;
-use carbon::{log_error, log_info, net};
+use carbon::{log_error, log_info, log_warn, net, sandbox};
 
 fn main() -> ExitCode {
     let path = std::env::args()
@@ -70,19 +70,6 @@ fn run(config: config::Config) -> ExitCode {
         None
     };
 
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    runtime.enable_all();
-    if config.max_threads > 0 {
-        runtime.worker_threads(config.max_threads);
-    }
-    let runtime = match runtime.build() {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            log_error!(Category::General, "Cannot start the runtime: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let proxy = match Proxy::new(&config) {
         Ok(proxy) => proxy,
         Err(message) => {
@@ -90,14 +77,43 @@ fn run(config: config::Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Starts one instance of every mod; a mod that cannot run stops the start
-    let mods = match runtime.block_on(ModHost::new(&config)) {
+    // Compiles the mods; none of their code runs yet
+    let mods = match ModHost::load(&config) {
         Ok(mods) => mods,
         Err(message) => {
             log_error!(Category::Mod, "{message}");
             return ExitCode::FAILURE;
         }
     };
+    // Asked now: inside the sandbox the answer would ignore a container's limit
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+
+    // Everything that needs the whole operating system is done. From here
+    // on, and before the first thread, the first listener and the first
+    // instruction of a mod, the kernel keeps only what serving needs.
+    if let Err(message) = enter_sandbox(&config, static_files.root()) {
+        log_error!(Category::Security, "{message}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    runtime.worker_threads(match config.max_threads {
+        0 => cpus,
+        threads => threads,
+    });
+    let runtime = match runtime.build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            log_error!(Category::General, "Cannot start the runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Starts one instance of every mod; a mod that cannot run stops the start
+    if let Err(message) = runtime.block_on(mods.start()) {
+        log_error!(Category::Mod, "{message}");
+        return ExitCode::FAILURE;
+    }
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let kernel = Arc::new(Kernel {
         routes: RouteTable::new(&config),
@@ -115,4 +131,66 @@ fn run(config: config::Config) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Confines the process to what the configuration needs (`sandbox.rs`).
+fn enter_sandbox(config: &config::Config, web_root: &Path) -> Result<(), String> {
+    if config.sandbox == Sandbox::Off {
+        log_warn!(
+            Category::Security,
+            "Sandbox off: the server process is not confined"
+        );
+        return Ok(());
+    }
+    let mut plan = sandbox::Plan {
+        read: vec![web_root.to_owned()],
+        write: log_dir(config),
+        listen: vec![config.port],
+        connect: config.proxy_routes.iter().map(|r| r.port).collect(),
+    };
+    if config.use_https {
+        plan.listen.push(config.https_port);
+    }
+    if let Some(dir) = &plan.write
+        && web_root.starts_with(dir)
+    {
+        log_warn!(
+            Category::Security,
+            "The log directory {} contains the web root, so the sandbox cannot keep the \
+             server from writing there: give log_file a directory of its own",
+            dir.display()
+        );
+    }
+    let report = sandbox::enter(&plan)?;
+    if report.complete() {
+        log_info!(
+            Category::Security,
+            "Sandbox on: files, network and system calls are restricted"
+        );
+        return Ok(());
+    }
+    let missing = report.missing().join(", ");
+    if config.sandbox == Sandbox::Required {
+        return Err(format!(
+            "sandbox = required, but this system cannot restrict: {missing}"
+        ));
+    }
+    log_warn!(
+        Category::Security,
+        "Sandbox incomplete, this system cannot restrict: {missing}"
+    );
+    Ok(())
+}
+
+/// The directory the log file is written and rotated in, if there is one.
+fn log_dir(config: &config::Config) -> Option<PathBuf> {
+    if config.log_file.is_empty() {
+        return None;
+    }
+    let dir = match Path::new(&config.log_file).parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    // No directory, no log file: logging went to the console only
+    std::fs::canonicalize(dir).ok()
 }

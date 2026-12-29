@@ -27,6 +27,16 @@ pub const PROXY_MAX_ROUTES: usize = 16;
 pub const MAX_MODS: usize = 32;
 pub const MAX_MOD_ROUTES: usize = 64;
 
+/// Whether the kernel confines itself (`sandbox`), see `sandbox.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sandbox {
+    Off,
+    /// As much as the running system can enforce.
+    On,
+    /// All of it, or the server does not start.
+    Required,
+}
+
 /// What happens to a mod instance whose memory looks like a leak.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeakAction {
@@ -104,6 +114,7 @@ pub struct Config {
     pub log_mode: LogMode,
     pub enable_http2: bool,
     pub enable_websocket: bool,
+    pub sandbox: Sandbox,
     pub www_path: String,
     pub max_connections: usize,
     pub ssl_cert_path: String,
@@ -132,6 +143,7 @@ impl Default for Config {
             log_mode: LogMode::Classic,
             enable_http2: false,
             enable_websocket: false,
+            sandbox: Sandbox::On,
             www_path: "www".into(),
             max_connections: 1024,
             ssl_cert_path: "ssl/cert/cert.pem".into(),
@@ -271,6 +283,19 @@ fn parse(content: &[u8]) -> Result<Config, String> {
             }
             "enable_http2" => config.enable_http2 = parse_bool(value),
             "enable_websocket" => config.enable_websocket = parse_bool(value),
+            // A typo must not switch the sandbox off
+            "sandbox" => {
+                config.sandbox = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "yes" | "1" => Sandbox::On,
+                    "off" | "false" | "no" | "0" => Sandbox::Off,
+                    "required" => Sandbox::Required,
+                    _ => {
+                        return Err(format!(
+                            "sandbox on line {number} must be on, off or required"
+                        ));
+                    }
+                };
+            }
             "www_path" => config.www_path = value.into(),
             "max_connections" => max_connections.set(value, number),
             "ssl_cert_path" => config.ssl_cert_path = value.into(),
@@ -672,6 +697,7 @@ mod tests {
         let config = ok("port = 81\nhttps_port = 8443\nuse_https = true\n\
              log_file = a.log\nmax_threads = 7\nrunning = true\nserver_name = example.org\n\
              log_mode = advanced\nenable_http2 = true\nenable_websocket = true\n\
+             sandbox = required\n\
              www_path = site\nmax_connections = 99\nssl_cert_path = c.pem\n\
              ssl_key_path = k.pem\nproxy_pass = /api/ http://backend:3000/v1/\n\
              proxy_timeout = 5\nproxy_max_body = 12\n");
@@ -686,6 +712,7 @@ mod tests {
             log_mode: LogMode::Advanced,
             enable_http2: true,
             enable_websocket: true,
+            sandbox: Sandbox::Required,
             www_path: "site".into(),
             max_connections: 99,
             ssl_cert_path: "c.pem".into(),
@@ -967,6 +994,9 @@ mod tests {
         assert!(err("mod_memory_limit = b 16M\n").contains("which no mod line defines"));
         assert!(err("mod_cpu_ms = 0\n").contains("between 1 and 60000"));
         assert!(err("mod_leak_action = panic\n").contains("warn or recycle"));
+        assert!(err("sandbox = of\n").contains("must be on, off or required"));
+        assert_eq!(ok("sandbox = OFF\n").sandbox, Sandbox::Off);
+        assert_eq!(ok("sandbox = off\nsandbox = yes\n").sandbox, Sandbox::On);
         assert!(err("mod_max_body = 2G\n").contains("at most 1G"));
         assert!(err("mod_max_response = 2G\n").contains("at most 1G"));
         assert!(

@@ -8,4 +8,5 @@ pub mod mods;
 pub mod net;
 pub mod rate_limit;
 pub mod route;
+pub mod sandbox;
 pub mod services;

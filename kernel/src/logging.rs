@@ -74,7 +74,8 @@ impl Category {
 const COLOR_RESET: &str = "\x1b[0m";
 /// The C logger's message buffer is 4096 bytes including the terminator.
 const MAX_MESSAGE: usize = 4095;
-const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+/// The log file is rotated when it has this many bytes.
+pub const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 const MAX_BACKUPS: u32 = 5;
 
 /// Most verbose level that is written, 0 = nothing. Warn until `init`.

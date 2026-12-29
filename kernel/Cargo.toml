@@ -33,6 +33,16 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 wasmtime = { version = "52", default-features = false, features = ["runtime", "cranelift", "std", "async"] }
 # Same version Wasmtime itself uses; only reads section headers of a mod
 wasmparser = { version = "0.264", default-features = false, features = ["std"] }
+landlock = "0.4"
+seccompiler = "0.5"
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+# Enters the sandbox for real, so it needs a process of its own without the
+# test harness and its threads
+[[test]]
+name = "sandbox"
+harness = false
+

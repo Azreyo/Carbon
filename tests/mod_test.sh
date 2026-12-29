@@ -219,6 +219,24 @@ else
     fail "a mod that never logs starts without the log grant -- $(grep -F "mod 'plain'" plain.out)"
 fi
 
+# --- the kernel's own sandbox ------------------------------------------------
+# What it does to the process is tested by "cargo test --test sandbox". Here:
+# the switch. The main run above had it on, which is the default.
+{ base_config; echo "sandbox = off"; } > nosandbox.conf
+timeout 3 "$SERVER" nosandbox.conf > nosandbox.out 2>&1
+if [ $? -eq 124 ] && grep -qF "Sandbox off" nosandbox.out; then
+    pass "sandbox = off starts and says so"
+else
+    fail "sandbox = off starts and says so -- $(tail -2 nosandbox.out)"
+fi
+{ base_config; echo "sandbox = of"; } > badsandbox.conf
+timeout 3 "$SERVER" badsandbox.conf > badsandbox.out 2>&1
+if [ $? -eq 1 ] && grep -qF "must be on, off or required" badsandbox.out; then
+    pass "a mistyped sandbox value refuses the start"
+else
+    fail "a mistyped sandbox value refuses the start -- $(tail -2 badsandbox.out)"
+fi
+
 # --- HTTPS and HTTP/2 --------------------------------------------------------
 openssl req -x509 -newkey rsa:2048 -nodes -keyout ssl/key.pem -out ssl/cert.pem \
     -subj /CN=localhost -days 1 >/dev/null 2>&1

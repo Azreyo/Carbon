@@ -16,7 +16,7 @@ use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,7 +76,9 @@ const MAX_INSTANCES: usize = 4096;
 /// so an idle server does not wake up a thousand times a second.
 struct Clock {
     shared: Arc<ClockShared>,
-    thread: thread::Thread,
+    engine: Engine,
+    /// The ticking thread, once `start` has run.
+    thread: OnceLock<thread::Thread>,
 }
 
 struct ClockShared {
@@ -85,12 +87,26 @@ struct ClockShared {
 }
 
 impl Clock {
-    fn start(engine: Engine) -> std::io::Result<Clock> {
-        let shared = Arc::new(ClockShared {
-            running: AtomicUsize::new(0),
-            stopped: AtomicBool::new(false),
-        });
-        let ticker = Arc::clone(&shared);
+    /// A clock that does not tick yet: mods are loaded before the kernel
+    /// starts its threads.
+    fn new(engine: Engine) -> Clock {
+        Clock {
+            shared: Arc::new(ClockShared {
+                running: AtomicUsize::new(0),
+                stopped: AtomicBool::new(false),
+            }),
+            engine,
+            thread: OnceLock::new(),
+        }
+    }
+
+    /// Starts the ticking thread. No mod may run before this.
+    fn start(&self) -> std::io::Result<()> {
+        if self.thread.get().is_some() {
+            return Ok(());
+        }
+        let ticker = Arc::clone(&self.shared);
+        let engine = self.engine.clone();
         let handle = thread::Builder::new()
             .name("carbon-mod-clock".into())
             .spawn(move || {
@@ -103,16 +119,20 @@ impl Clock {
                     }
                 }
             })?;
-        Ok(Clock {
-            shared,
-            thread: handle.thread().clone(),
-        })
+        let _ = self.thread.set(handle.thread().clone());
+        Ok(())
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
     }
 
     /// Keeps the clock ticking until the returned guard is dropped.
     fn run(&self) -> Running<'_> {
         if self.shared.running.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.thread.unpark();
+            self.wake();
         }
         Running(self)
     }
@@ -121,7 +141,7 @@ impl Clock {
 impl Drop for Clock {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Relaxed);
-        self.thread.unpark();
+        self.wake();
     }
 }
 
@@ -181,6 +201,8 @@ enum Outcome {
 
 struct Mod {
     name: Arc<str>,
+    /// The file it was loaded from, for the log.
+    path: Box<str>,
     module: Module,
     linker: Linker<ModState>,
     limits: ModLimits,
@@ -240,6 +262,11 @@ impl Mod {
         api::link(&mut linker, config.caps).map_err(|e| reason(&e))?;
         // Catches an import whose signature differs from the ABI
         linker.instantiate_pre(&module).map_err(|e| reason(&e))?;
+        // The image instances get their first memory from is made now: later
+        // the sandbox no longer lets the kernel create the file it lives in
+        module
+            .initialize_copy_on_write_image()
+            .map_err(|e| reason(&e))?;
 
         let instances = match config.limits.instances {
             0 => thread::available_parallelism()
@@ -250,6 +277,7 @@ impl Mod {
         let exports_ws_close = module.get_export(Call::WsClose.export()).is_some();
         Ok(Mod {
             name: config.name.as_str().into(),
+            path: config.path.as_str().into(),
             module,
             linker,
             limits: config.limits.clone(),
@@ -662,14 +690,20 @@ fn check_exports(module: &Module) -> Result<(), String> {
 /// All mods of the server.
 pub struct ModHost {
     mods: Vec<Arc<Mod>>,
+    clock: Option<Arc<Clock>>,
 }
 
 impl ModHost {
-    /// Loads every configured mod and starts one instance of each, so a mod
-    /// that cannot run is found at startup and not by the first visitor.
-    pub async fn new(config: &Config) -> Result<ModHost, String> {
+    /// Reads, checks and compiles every configured mod. No code of a mod
+    /// runs here and no thread is started: this is the part of the start that
+    /// happens before the kernel enters its sandbox, which afterwards forbids
+    /// new executable memory. [`ModHost::start`] must follow.
+    pub fn load(config: &Config) -> Result<ModHost, String> {
         if config.mods.is_empty() {
-            return Ok(ModHost { mods: Vec::new() });
+            return Ok(ModHost {
+                mods: Vec::new(),
+                clock: None,
+            });
         }
         let mut engine_config = wasmtime::Config::new();
         engine_config.epoch_interruption(true);
@@ -685,24 +719,13 @@ impl ModHost {
         engine_config.wasm_extended_const(false);
         engine_config.wasm_stack_switching(false);
         let engine = Engine::new(&engine_config).map_err(|e| reason(&e))?;
-        let clock = Arc::new(Clock::start(engine.clone()).map_err(|e| e.to_string())?);
+        let clock = Arc::new(Clock::new(engine.clone()));
 
         let mut mods = Vec::with_capacity(config.mods.len());
         for mod_config in &config.mods {
             let fail =
                 |error: String| format!("mod '{}' ({}): {error}", mod_config.name, mod_config.path);
             let module = Mod::load(&engine, mod_config, Arc::clone(&clock)).map_err(fail)?;
-            let first = module.start().await.map_err(fail)?;
-            lock(&module.idle).push(first);
-            log_info!(
-                Category::Mod,
-                "Mod '{}' loaded from {}: {} instances, {} KiB memory and {} ms CPU each",
-                mod_config.name,
-                mod_config.path,
-                module.slots.available_permits(),
-                mod_config.limits.memory_limit / 1024,
-                mod_config.limits.cpu_ms
-            );
             mods.push(Arc::new(module));
         }
         let instances: usize = mods
@@ -715,7 +738,10 @@ impl ModHost {
                  lower mod_instances"
             ));
         }
-        let host = ModHost { mods };
+        let host = ModHost {
+            mods,
+            clock: Some(clock),
+        };
         for route in &config.ws_routes {
             if !host.handles_ws(route.module) {
                 return Err(format!(
@@ -726,6 +752,33 @@ impl ModHost {
             }
         }
         Ok(host)
+    }
+
+    /// Starts one instance of each mod, so a mod that cannot run is found at
+    /// startup and not by the first visitor.
+    pub async fn start(&self) -> Result<(), String> {
+        if let Some(clock) = &self.clock {
+            clock
+                .start()
+                .map_err(|e| format!("cannot start the mod clock: {e}"))?;
+        }
+        for module in &self.mods {
+            let first = module
+                .start()
+                .await
+                .map_err(|error| format!("mod '{}' ({}): {error}", module.name, module.path))?;
+            lock(&module.idle).push(first);
+            log_info!(
+                Category::Mod,
+                "Mod '{}' loaded from {}: {} instances, {} KiB memory and {} ms CPU each",
+                module.name,
+                module.path,
+                module.slots.available_permits(),
+                module.limits.memory_limit / 1024,
+                module.limits.cpu_ms
+            );
+        }
+        Ok(())
     }
 
     /// Answers a request routed to the mod with this index.

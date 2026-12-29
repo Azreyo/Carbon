@@ -184,6 +184,35 @@ def started():
         return None
 
 
+# --- the kernel's own sandbox -------------------------------------------------
+def test_sandbox():
+    """The server under test confines itself (the default). What that means
+    for the process is tested from inside by `cargo test --test sandbox`."""
+    if not ARGS.log or not ARGS.pid:
+        return
+    if not log_has("Sandbox on:"):
+        incomplete = [line for line in log_lines() if "Sandbox" in line]
+        check("sandbox: the log says what is enforced", bool(incomplete), incomplete)
+        print("       sandbox not complete on this system, process checks skipped")
+        return
+    check("sandbox: files, network and system calls are restricted", True)
+    with open(f"/proc/{ARGS.pid}/status") as f:
+        status = dict(line.rstrip("\n").split(":\t", 1) for line in f if ":\t" in line)
+    check("sandbox: the process has a system call filter and no way to new privileges",
+          status.get("Seccomp") == "2" and status.get("NoNewPrivs") == "1",
+          {k: status.get(k) for k in ("Seccomp", "NoNewPrivs")})
+    threads = os.listdir(f"/proc/{ARGS.pid}/task")
+    filtered = 0
+    for tid in threads:
+        try:
+            with open(f"/proc/{ARGS.pid}/task/{tid}/status") as f:
+                filtered += "Seccomp:\t2\n" in f.read()
+        except OSError:
+            filtered += 1  # a thread that just ended
+    check("sandbox: every thread is inside", filtered == len(threads) and len(threads) > 1,
+          f"{filtered} of {len(threads)}")
+
+
 # --- headers: a real mod on top of static files ------------------------------
 def test_headers():
     a = get("/site/page.html")
@@ -888,7 +917,7 @@ def test_ws():
 def main():
     start = time.monotonic()
     first = started() if ARGS.pid else None
-    for test in (test_headers, test_echo, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
+    for test in (test_sandbox, test_headers, test_echo, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
         try:
@@ -900,6 +929,10 @@ def main():
     if ARGS.pid:
         check("end: it is still the same server process",
               first is not None and started() == first)
+    try:
+        test_sandbox()  # again: the threads started under load are inside too
+    except Exception as error:
+        check("test_sandbox ran to the end", False, repr(error))
     if ARGS.log:
         panics = [line for line in log_lines() if "panicked at" in line]
         check("end: the kernel never panicked", not panics, panics[:2])
