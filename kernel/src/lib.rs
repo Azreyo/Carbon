@@ -2,6 +2,9 @@
 //! needs to run lives here; everything else is a mod.
 
 pub mod config;
+pub mod http;
 pub mod logging;
+pub mod net;
 pub mod rate_limit;
+pub mod route;
 pub mod services;

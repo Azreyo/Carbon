@@ -1,0 +1,370 @@
+//! The request path shared by HTTP/1.1 and HTTP/2: checks that apply to every
+//! request, then the route's service. The order is the one of the C server's
+//! `http1_run`: HTTPS redirect, rate limit, service.
+
+use std::convert::Infallible;
+use std::io;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use bytes::Bytes;
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, Request, Response, StatusCode, Uri, Version};
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::body::Incoming;
+
+use crate::config::Config;
+use crate::logging::Category;
+use crate::rate_limit::RateLimiter;
+use crate::route::{RouteTable, Target};
+use crate::services::static_files::{StaticFiles, sanitize_url};
+use crate::{log_info, log_warn};
+
+/// Requests served on one HTTP/1.x connection before it is closed.
+pub const MAX_KEEP_ALIVE_REQUESTS: u32 = 100;
+
+pub type Body = UnsyncBoxBody<Bytes, io::Error>;
+
+pub fn full(data: impl Into<Bytes>) -> Body {
+    Full::new(data.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+pub fn empty() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
+/// Everything the kernel shares between connections.
+pub struct Kernel {
+    pub config: Config,
+    pub routes: RouteTable,
+    pub static_files: StaticFiles,
+    pub rate_limiter: RateLimiter,
+}
+
+/// State of one client connection, shared by its requests and its I/O.
+pub struct Conn {
+    pub ip: IpAddr,
+    pub tls: bool,
+    /// Requests started on this connection.
+    pub requests: AtomicU32,
+    /// Requests whose response is not fully sent yet.
+    pub active: AtomicU32,
+    /// Last time bytes moved or a request finished, in ms since `epoch`.
+    last_activity: AtomicU64,
+    epoch: Instant,
+}
+
+impl Conn {
+    pub fn new(ip: IpAddr, tls: bool) -> Self {
+        Conn {
+            ip,
+            tls,
+            requests: AtomicU32::new(0),
+            active: AtomicU32::new(0),
+            last_activity: AtomicU64::new(0),
+            epoch: Instant::now(),
+        }
+    }
+
+    pub fn touch(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        self.last_activity.store(now, Ordering::Relaxed);
+    }
+
+    /// Milliseconds since anything last happened on the connection.
+    pub fn idle_ms(&self) -> u64 {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        now.saturating_sub(self.last_activity.load(Ordering::Relaxed))
+    }
+}
+
+/// Marks a request as in flight until its response body has been sent (or
+/// dropped), so the idle timeout never fires in the middle of a response.
+struct ActiveGuard(Arc<Conn>);
+
+impl ActiveGuard {
+    fn new(conn: Arc<Conn>) -> Self {
+        conn.active.fetch_add(1, Ordering::Relaxed);
+        ActiveGuard(conn)
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct TrackedBody {
+    inner: Body,
+    _guard: ActiveGuard,
+}
+
+impl HttpBody for TrackedBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// What a service needs to know about a request.
+pub struct RequestInfo<'a> {
+    pub method: &'a Method,
+    pub uri: &'a Uri,
+    pub version: Version,
+    pub headers: &'a HeaderMap,
+    pub head_only: bool,
+    /// Whether the connection may stay open after the response.
+    pub keep_alive: bool,
+}
+
+const SECURITY_HEADERS: [(&str, &str); 6] = [
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "strict-origin-when-cross-origin"),
+    (
+        "permissions-policy",
+        "geolocation=(), microphone=(), camera=()",
+    ),
+    (
+        "content-security-policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
+         font-src 'self' https://fonts.gstatic.com; script-src 'self'; img-src 'self' data:; \
+         frame-ancestors 'none'; base-uri 'self'; form-action 'self';",
+    ),
+    (
+        "strict-transport-security",
+        "max-age=31536000; includeSubDomains",
+    ),
+];
+
+pub fn add_security_headers(headers: &mut HeaderMap) {
+    for (name, value) in SECURITY_HEADERS {
+        headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+}
+
+/// Says whether the connection stays open. HTTP/2 has no such headers.
+pub fn add_connection_headers(headers: &mut HeaderMap, version: Version, keep_alive: bool) {
+    if version >= Version::HTTP_2 {
+        return;
+    }
+    if keep_alive {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5, max=100"),
+        );
+    } else {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+}
+
+/// A response that is only a status: "404 Not Found\n" as plain text.
+pub fn status_response(
+    status: StatusCode,
+    req: &RequestInfo<'_>,
+    keep_alive: bool,
+    extra: Option<(HeaderName, HeaderValue)>,
+) -> Response<Body> {
+    let text = format!(
+        "{} {}\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("Unknown")
+    );
+    let mut response = Response::new(if req.head_only {
+        empty()
+    } else {
+        full(text.clone())
+    });
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(text.len()));
+    if let Some((name, value)) = extra {
+        headers.insert(name, value);
+    }
+    add_connection_headers(headers, req.version, keep_alive);
+    add_security_headers(headers);
+    response
+}
+
+/// Whether the client wants the connection kept open (HTTP/1.x rules).
+fn wants_keep_alive(version: Version, headers: &HeaderMap) -> bool {
+    let mut keep_alive = version >= Version::HTTP_11;
+    for value in headers.get_all(header::CONNECTION) {
+        let Ok(value) = value.to_str() else { continue };
+        let value = value.to_ascii_lowercase();
+        if value.contains("close") {
+            keep_alive = false;
+        } else if value.contains("keep-alive") {
+            keep_alive = true;
+        }
+    }
+    keep_alive
+}
+
+/// A request that announces a body. Static files never take one.
+fn has_body(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return true;
+    }
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+}
+
+/// The host name of a Host header without its port, if it is a plain DNS
+/// name or IP literal.
+fn host_without_port(host: &str) -> Option<&str> {
+    let name = if host.starts_with('[') {
+        &host[..=host.find(']')?]
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':');
+    (!name.is_empty() && name.len() < 256 && name.chars().all(plain)).then_some(name)
+}
+
+/// Redirects to the same host, path and query string over HTTPS.
+fn https_redirect(config: &Config, req: &RequestInfo<'_>, keep_alive: bool) -> Response<Body> {
+    // The target is echoed back, so it must pass the same checks as a file path
+    if sanitize_url(req.uri.path()).is_none() {
+        return status_response(StatusCode::FORBIDDEN, req, keep_alive, None);
+    }
+    let target = req.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    if target.bytes().any(|b| b <= 0x20 || b > 0x7E) {
+        return status_response(StatusCode::BAD_REQUEST, req, keep_alive, None);
+    }
+
+    let host = req
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| req.uri.authority().map(|a| a.as_str()))
+        .and_then(host_without_port)
+        .unwrap_or(&config.server_name);
+    let port = if config.https_port == 443 {
+        String::new()
+    } else {
+        format!(":{}", config.https_port)
+    };
+    let slash = if target.starts_with('/') { "" } else { "/" };
+    match HeaderValue::from_str(&format!("https://{host}{port}{slash}{target}")) {
+        Ok(location) => status_response(
+            StatusCode::MOVED_PERMANENTLY,
+            req,
+            keep_alive,
+            Some((header::LOCATION, location)),
+        ),
+        Err(_) => status_response(StatusCode::BAD_REQUEST, req, keep_alive, None),
+    }
+}
+
+fn too_many_requests(req: &RequestInfo<'_>) -> Response<Body> {
+    status_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        req,
+        false,
+        Some((header::RETRY_AFTER, HeaderValue::from_static("60"))),
+    )
+}
+
+/// Serves one request. Never fails: every problem becomes a response.
+pub async fn handle(
+    kernel: Arc<Kernel>,
+    conn: Arc<Conn>,
+    request: Request<Incoming>,
+) -> Result<Response<impl HttpBody<Data = Bytes, Error = io::Error>>, Infallible> {
+    let guard = ActiveGuard::new(Arc::clone(&conn));
+    conn.touch();
+    let served = conn.requests.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let (parts, _body) = request.into_parts();
+    let keep_alive = parts.version >= Version::HTTP_2
+        || (wants_keep_alive(parts.version, &parts.headers) && served < MAX_KEEP_ALIVE_REQUESTS);
+    let req = RequestInfo {
+        method: &parts.method,
+        uri: &parts.uri,
+        version: parts.version,
+        headers: &parts.headers,
+        head_only: parts.method == Method::HEAD,
+        keep_alive,
+    };
+    let needs_tls = kernel.config.use_https && !conn.tls;
+
+    let response = match kernel.routes.resolve(req.uri.path()) {
+        Target::Static => {
+            if req.method != Method::GET && req.method != Method::HEAD {
+                // A request body may follow that is not read, so close
+                status_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &req,
+                    false,
+                    Some((header::ALLOW, HeaderValue::from_static("GET, HEAD"))),
+                )
+            } else if has_body(req.headers) {
+                status_response(StatusCode::BAD_REQUEST, &req, false, None)
+            } else if needs_tls {
+                https_redirect(&kernel.config, &req, keep_alive)
+            } else if !kernel.rate_limiter.check(conn.ip) {
+                too_many_requests(&req)
+            } else {
+                let response = kernel.static_files.serve(&req).await;
+                if response.status() == StatusCode::FORBIDDEN {
+                    log_warn!(
+                        Category::Security,
+                        "Blocked request for {} from {}",
+                        req.uri.path(),
+                        conn.ip
+                    );
+                }
+                response
+            }
+        }
+    };
+
+    log_info!(
+        Category::Http,
+        "{} \"{} {}\" {}",
+        conn.ip,
+        req.method,
+        req.uri,
+        response.status().as_u16()
+    );
+
+    Ok(response.map(|inner| TrackedBody {
+        inner,
+        _guard: guard,
+    }))
+}
