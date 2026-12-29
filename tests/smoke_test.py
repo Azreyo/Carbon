@@ -774,11 +774,23 @@ else:
                                   headers=[f"Content-Length: {len(payload)}"]), timeout=10)
         return st == 200 and len(json.loads(b)["body"]) == len(payload), st
 
-    @proxy_check("proxy: Content-Length plus Transfer-Encoding returns 400")
+    # RFC 9112 6.1 allows two safe answers to a request with both headers:
+    # refuse it, or read it as chunked and close the connection afterwards.
+    # Either way no second request may be served from what follows.
+    @proxy_check("proxy: Content-Length plus Transfer-Encoding is refused or ends the connection")
     def _():
-        st = pone(preq("POST", "/proxy/echo", close=True, body=b"5\r\nhello\r\n0\r\n\r\n",
-                       headers=["Content-Length: 15", "Transfer-Encoding: chunked"]))[0]
-        return st == 400, st
+        c = ProxyConn()
+        try:
+            c.send(preq("POST", "/proxy/echo", body=b"5\r\nhello\r\n0\r\n\r\n",
+                        headers=["Content-Length: 15", "Transfer-Encoding: chunked"])
+                   + preq("GET", "/proxy/ping"))
+            st, _h, b, closed = c.response()
+            if st == 400:
+                return True, st
+            read_as_chunked = st == 200 and json.loads(b)["body"] == "hello"
+            return read_as_chunked and (closed or c.at_eof()), (st, bytes(c.buf[:40]))
+        finally:
+            c.close()
 
     @proxy_check("proxy: two different Content-Length headers return 400")
     def _():

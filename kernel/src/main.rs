@@ -7,6 +7,7 @@ use carbon::http::Kernel;
 use carbon::logging::{self, Category};
 use carbon::rate_limit::RateLimiter;
 use carbon::route::RouteTable;
+use carbon::services::proxy::Proxy;
 use carbon::services::static_files::StaticFiles;
 use carbon::{log_error, log_info, net};
 
@@ -81,13 +82,23 @@ fn run(config: config::Config) -> ExitCode {
         }
     };
 
+    let proxy = match Proxy::new(&config) {
+        Ok(proxy) => proxy,
+        Err(message) => {
+            log_error!(Category::Network, "{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (stop, stopping) = tokio::sync::watch::channel(false);
     let kernel = Arc::new(Kernel {
         routes: RouteTable::new(&config),
         static_files,
         rate_limiter,
+        proxy,
+        stopping,
         config,
     });
-    match runtime.block_on(net::run(kernel, tls)) {
+    match runtime.block_on(net::run(kernel, tls, stop)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             log_error!(Category::Network, "{err}");

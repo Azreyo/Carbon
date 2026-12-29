@@ -80,7 +80,11 @@ fn bind(port: u16) -> io::Result<TcpListener> {
 }
 
 /// Binds the listeners and serves until SIGINT or SIGTERM.
-pub async fn run(kernel: Arc<Kernel>, tls: Option<TlsAcceptor>) -> io::Result<()> {
+pub async fn run(
+    kernel: Arc<Kernel>,
+    tls: Option<TlsAcceptor>,
+    stop: watch::Sender<bool>,
+) -> io::Result<()> {
     let config = &kernel.config;
     // Bind everything first so a port clash fails fast
     let http = bind(config.port).map_err(|e| {
@@ -102,7 +106,7 @@ pub async fn run(kernel: Arc<Kernel>, tls: Option<TlsAcceptor>) -> io::Result<()
     let mut terminate = signal(SignalKind::terminate())?;
 
     let permits = Arc::new(Semaphore::new(config.max_connections.max(1)));
-    let (stop, stopped) = watch::channel(false);
+    let stopped = stop.subscribe();
 
     tokio::spawn(accept_loop(
         Arc::clone(&kernel),
@@ -205,9 +209,9 @@ async fn connection(
     ip: IpAddr,
     tls: Option<TlsAcceptor>,
     stopped: watch::Receiver<bool>,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 ) {
-    let conn = Arc::new(Conn::new(ip, tls.is_some()));
+    let conn = Arc::new(Conn::new(ip, tls.is_some(), permit));
     let Some(acceptor) = tls else {
         return serve_http1(kernel, conn, stream, stopped).await;
     };
@@ -437,15 +441,19 @@ impl<S> TimedIo<S> {
         }
     }
 
+    /// Handles the result of a write or flush. `wrote` says whether bytes
+    /// went out: only that counts as activity, a flush with nothing to send
+    /// must not restart the idle timeout.
     fn written<T>(
         &mut self,
         cx: &mut Context<'_>,
         result: Poll<io::Result<T>>,
+        wrote: bool,
     ) -> Poll<io::Result<T>> {
         match result {
             Poll::Ready(result) => {
                 self.stalled = None;
-                if result.is_ok() {
+                if wrote {
                     self.conn.touch();
                 }
                 Poll::Ready(result)
@@ -499,7 +507,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write(cx, data);
-        self.written(cx, result)
+        let wrote = matches!(result, Poll::Ready(Ok(n)) if n > 0);
+        self.written(cx, result, wrote)
     }
 
     fn poll_write_vectored(
@@ -508,7 +517,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        self.written(cx, result)
+        let wrote = matches!(result, Poll::Ready(Ok(n)) if n > 0);
+        self.written(cx, result, wrote)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -517,7 +527,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.inner).poll_flush(cx);
-        self.written(cx, result)
+        self.written(cx, result, false)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

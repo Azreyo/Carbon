@@ -18,12 +18,15 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::Incoming;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use crate::config::Config;
 use crate::logging::Category;
 use crate::rate_limit::RateLimiter;
 use crate::route::{RouteTable, Target};
+use crate::services::proxy::Proxy;
 use crate::services::static_files::{StaticFiles, sanitize_url};
+use crate::services::websocket;
 use crate::{log_info, log_warn};
 
 /// Requests served on one HTTP/1.x connection before it is closed.
@@ -47,6 +50,9 @@ pub struct Kernel {
     pub routes: RouteTable,
     pub static_files: StaticFiles,
     pub rate_limiter: RateLimiter,
+    pub proxy: Proxy,
+    /// Becomes true when the server is shutting down.
+    pub stopping: watch::Receiver<bool>,
 }
 
 /// State of one client connection, shared by its requests and its I/O.
@@ -60,10 +66,12 @@ pub struct Conn {
     /// Last time bytes moved or a request finished, in ms since `epoch`.
     last_activity: AtomicU64,
     epoch: Instant,
+    /// The connection's share of `max_connections`, held while anything uses it.
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Conn {
-    pub fn new(ip: IpAddr, tls: bool) -> Self {
+    pub fn new(ip: IpAddr, tls: bool, permit: OwnedSemaphorePermit) -> Self {
         Conn {
             ip,
             tls,
@@ -71,6 +79,7 @@ impl Conn {
             active: AtomicU32::new(0),
             last_activity: AtomicU64::new(0),
             epoch: Instant::now(),
+            _permit: permit,
         }
     }
 
@@ -138,6 +147,19 @@ pub struct RequestInfo<'a> {
     pub head_only: bool,
     /// Whether the connection may stay open after the response.
     pub keep_alive: bool,
+}
+
+impl<'a> RequestInfo<'a> {
+    pub fn of<B>(request: &'a Request<B>, keep_alive: bool) -> Self {
+        RequestInfo {
+            method: request.method(),
+            uri: request.uri(),
+            version: request.version(),
+            headers: request.headers(),
+            head_only: request.method() == Method::HEAD,
+            keep_alive,
+        }
+    }
 }
 
 const SECURITY_HEADERS: [(&str, &str); 6] = [
@@ -310,21 +332,51 @@ pub async fn handle(
     conn.touch();
     let served = conn.requests.fetch_add(1, Ordering::Relaxed) + 1;
 
-    let (parts, _body) = request.into_parts();
-    let keep_alive = parts.version >= Version::HTTP_2
-        || (wants_keep_alive(parts.version, &parts.headers) && served < MAX_KEEP_ALIVE_REQUESTS);
-    let req = RequestInfo {
-        method: &parts.method,
-        uri: &parts.uri,
-        version: parts.version,
-        headers: &parts.headers,
-        head_only: parts.method == Method::HEAD,
-        keep_alive,
-    };
+    let keep_alive = request.version() >= Version::HTTP_2
+        || (wants_keep_alive(request.version(), request.headers())
+            && served < MAX_KEEP_ALIVE_REQUESTS);
     let needs_tls = kernel.config.use_https && !conn.tls;
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let target = kernel.routes.resolve(uri.path());
+    let upgrade = kernel.config.enable_websocket && websocket::is_upgrade(request.headers());
 
-    let response = match kernel.routes.resolve(req.uri.path()) {
-        Target::Static => {
+    // Checks every kind of request has to pass. A refused request may carry a
+    // body nobody reads, so those answers close the connection.
+    let refused = {
+        let req = RequestInfo::of(&request, keep_alive);
+        if target == Target::Static && !upgrade {
+            None
+        } else if needs_tls {
+            Some(https_redirect(&kernel.config, &req, false))
+        } else if !kernel.rate_limiter.check(conn.ip) {
+            Some(too_many_requests(&req))
+        } else if upgrade
+            && target == Target::Static
+            && !websocket::origin_allowed(request.headers())
+        {
+            log_warn!(
+                Category::Security,
+                "{} WebSocket upgrade from foreign origin refused",
+                conn.ip
+            );
+            Some(status_response(StatusCode::FORBIDDEN, &req, false, None))
+        } else {
+            None
+        }
+    };
+
+    let response = match (refused, target) {
+        (Some(response), _) => response,
+        (None, Target::Proxy(route)) => {
+            kernel
+                .proxy
+                .forward(route, request, &conn, keep_alive)
+                .await
+        }
+        (None, Target::Static) if upgrade => websocket::upgrade(&kernel, &conn, request),
+        (None, Target::Static) => {
+            let req = RequestInfo::of(&request, keep_alive);
             if req.method != Method::GET && req.method != Method::HEAD {
                 // A request body may follow that is not read, so close
                 status_response(
@@ -345,7 +397,7 @@ pub async fn handle(
                     log_warn!(
                         Category::Security,
                         "Blocked request for {} from {}",
-                        req.uri.path(),
+                        uri.path(),
                         conn.ip
                     );
                 }
@@ -358,8 +410,8 @@ pub async fn handle(
         Category::Http,
         "{} \"{} {}\" {}",
         conn.ip,
-        req.method,
-        req.uri,
+        method,
+        uri,
         response.status().as_u16()
     );
 
