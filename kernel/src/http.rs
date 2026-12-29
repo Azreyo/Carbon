@@ -340,6 +340,7 @@ pub async fn handle(
     let needs_tls = kernel.config.use_https && !conn.tls;
     let method = request.method().clone();
     let uri = request.uri().clone();
+    let version = request.version();
     let target = kernel.routes.resolve(uri.path());
     let upgrade = kernel.config.enable_websocket && websocket::is_upgrade(request.headers());
 
@@ -368,7 +369,7 @@ pub async fn handle(
         }
     };
 
-    let response = match (refused, target) {
+    let mut response = match (refused, target) {
         (Some(response), _) => response,
         (None, Target::Proxy(route)) => {
             kernel
@@ -423,6 +424,12 @@ pub async fn handle(
         response.status().as_u16()
     );
 
+    // hyper answers in the response's version. Left at 1.1 for an HTTP/1.0
+    // client that asked for keep-alive, it adds "keep-alive" to our
+    // "Connection: close", and the client reuses a connection we are closing.
+    if version == Version::HTTP_10 {
+        *response.version_mut() = Version::HTTP_10;
+    }
     Ok(response.map(|inner| TrackedBody {
         inner,
         _guard: guard,

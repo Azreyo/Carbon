@@ -158,6 +158,35 @@ for i in range(3):
 s.close()
 check("3 requests on one keep-alive connection", ok)
 
+# An HTTP/1.0 client that asks for keep-alive: the last response the server
+# gives on a connection must say "close" and nothing else, or the client
+# sends its next request into a connection that is going away
+s = connect()
+first = last = None
+for i in range(100):
+    try:
+        s.sendall(f"GET /index.html HTTP/1.0\r\nHost: {HOST}\r\n"
+                  f"Connection: Keep-Alive\r\n\r\n".encode())
+        head, body = recv_response(s)
+    except (socket.timeout, OSError):
+        break
+    tokens = [v.strip().lower() for line in head.split(b"\r\n")[1:]
+              if line.lower().startswith(b"connection:")
+              for v in line.split(b":", 1)[1].decode().split(",")]
+    if i == 0:
+        first = tokens
+    last = (i + 1, status_of(head), tokens)
+    if "close" in tokens:
+        break
+try:
+    closed = s.recv(1) == b""
+except (socket.timeout, OSError):
+    closed = False
+s.close()
+check("HTTP/1.0 keep-alive is granted", first == ["keep-alive"], first)
+check("HTTP/1.0 keep-alive ends with \"Connection: close\" alone and a closed connection",
+      last is not None and last[1] == 200 and last[2] == ["close"] and closed, f"{last}, {closed}")
+
 # Request split across two TCP segments
 s = connect()
 s.sendall(b"GET /index.html HTTP/1.1\r\nHo")
