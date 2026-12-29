@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   carbon-server:
     build:
@@ -16,6 +14,10 @@ services:
       - USE_HTTPS=false
       - ENABLE_HTTP2=false
       - ENABLE_WEBSOCKET=false
+      # WebSocket echo (the bundled ws_echo mod); needs ENABLE_WEBSOCKET=true
+      - WS_ECHO=false
+      # Landlock + seccomp: on, off or required (refuse to start if incomplete)
+      - SANDBOX=on
       - MAX_THREADS=4
       - MAX_CONNECTIONS=1024
       - LOG_MODE=classic
@@ -26,6 +28,14 @@ services:
     volumes:
       - ./www:/app/www:ro
       - carbon-logs:/app/log
+      # Config fragments (*.conf), appended to the generated config in name order.
+      # For example a mods-conf/hello.conf with:
+      #   mod = hello /app/mods/hello.wasm
+      #   mod_route = /hello hello
+      #   mod_allow = hello log
+      # - ./mods-conf:/app/conf.d:ro
+      # Own mods; name them in a fragment (mod = name /app/my-mods/name.wasm)
+      # - ./my-mods:/app/my-mods:ro
       # For HTTPS, mount your certificates:
       # - ./ssl/cert:/app/ssl/cert:ro
       # - ./ssl/key:/app/ssl/key:ro

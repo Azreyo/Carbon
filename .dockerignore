@@ -5,8 +5,21 @@
 
 # Build artifacts
 server
-src/bin/
 *.o
+**/target/
+pgo-data/
+
+# The old C server is not part of the image
+src/
+Makefile
+
+# Local configuration and secrets
+.claude/
+.env
+**/*.pem
+**/*.key
+mods-conf/
+my-mods/
 
 # Log files
 log/

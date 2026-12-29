@@ -5,6 +5,8 @@ set -e
 # This script handles configuration and startup of the Carbon server
 
 CONFIG_FILE="/app/server.conf"
+FRAGMENT_DIR="/app/conf.d"
+FRAGMENTS=""
 
 # Helper: normalize boolean env vars (true/false/yes/no/1/0 -> true/false)
 normalize_bool() {
@@ -18,6 +20,8 @@ normalize_bool() {
 USE_HTTPS=$(normalize_bool "${USE_HTTPS:-false}")
 ENABLE_HTTP2=$(normalize_bool "${ENABLE_HTTP2:-false}")
 ENABLE_WEBSOCKET=$(normalize_bool "${ENABLE_WEBSOCKET:-false}")
+WS_ECHO=$(normalize_bool "${WS_ECHO:-false}")
+SANDBOX="${SANDBOX:-on}"
 
 # Validate configuration constraints
 validate_config() {
@@ -25,6 +29,21 @@ validate_config() {
     if [ "$ENABLE_HTTP2" = "true" ] && [ "$USE_HTTPS" != "true" ]; then
         echo "ERROR: HTTP/2 requires HTTPS to be enabled"
         echo "Set USE_HTTPS=true or disable HTTP/2 with ENABLE_HTTP2=false"
+        exit 1
+    fi
+
+    case "$SANDBOX" in
+        on|off|required) ;;
+        *)
+            echo "ERROR: SANDBOX must be on, off or required, not '$SANDBOX'"
+            exit 1
+            ;;
+    esac
+
+    # The echo is a mod on a WebSocket route, which needs the transport
+    if [ "$WS_ECHO" = "true" ] && [ "$ENABLE_WEBSOCKET" != "true" ]; then
+        echo "ERROR: WS_ECHO requires WebSocket to be enabled"
+        echo "Set ENABLE_WEBSOCKET=true or disable the echo with WS_ECHO=false"
         exit 1
     fi
 }
@@ -57,6 +76,9 @@ use_https = ${USE_HTTPS}
 enable_http2 = ${ENABLE_HTTP2}
 enable_websocket = ${ENABLE_WEBSOCKET}
 server_name = ${SERVER_NAME:-0.0.0.0}
+
+# Security
+sandbox = ${SANDBOX}
 
 # Performance configuration
 max_threads = ${MAX_THREADS:-0}
@@ -94,6 +116,38 @@ EOF
         done
         IFS="$OLD_IFS"
     } >> "$CONFIG_FILE"
+
+    if [ "$WS_ECHO" = "true" ]; then
+        cat >> "$CONFIG_FILE" << EOF
+
+# WebSocket echo
+mod = ws_echo /app/mods/ws_echo.wasm
+mod_allow = ws_echo ws
+ws_route = / ws_echo
+EOF
+    fi
+
+    append_fragments
+}
+
+# Append the user's config fragments (own mods and the like), in name order
+append_fragments() {
+    for fragment in "$FRAGMENT_DIR"/*.conf; do
+        # An unmatched pattern stays as it is
+        [ -f "$fragment" ] || continue
+        if [ ! -r "$fragment" ]; then
+            echo "ERROR: Config fragment $fragment is not readable"
+            exit 1
+        fi
+        {
+            echo ""
+            echo "# From $fragment"
+            cat "$fragment"
+            # In case the fragment does not end with a newline
+            echo ""
+        } >> "$CONFIG_FILE"
+        FRAGMENTS="$FRAGMENTS ${fragment##*/}"
+    done
 }
 
 # Validate SSL certificates if HTTPS is enabled
@@ -143,9 +197,14 @@ print_banner() {
     echo " HTTPS:      ${USE_HTTPS}"
     echo " HTTP/2:     ${ENABLE_HTTP2}"
     echo " WebSocket:  ${ENABLE_WEBSOCKET}"
+    echo " WS echo:    ${WS_ECHO}"
+    echo " Sandbox:    ${SANDBOX}"
     echo " Log Mode:   ${LOG_MODE:-classic}"
     if [ -n "${PROXY_PASS:-}" ]; then
         echo " Proxy:      ${PROXY_PASS}"
+    fi
+    if [ -n "$FRAGMENTS" ]; then
+        echo " Fragments: ${FRAGMENTS}"
     fi
     echo "========================================"
 }
@@ -159,15 +218,15 @@ main() {
     print_banner
 
     # Verify server binary exists and is executable
-    if [ ! -x /app/server ]; then
-        echo "ERROR: Server binary not found or not executable at /app/server"
+    if [ ! -x /app/carbon ]; then
+        echo "ERROR: Server binary not found or not executable at /app/carbon"
         exit 1
     fi
 
     echo "Starting Carbon server..."
 
     # Execute the server (replaces shell process)
-    exec /app/server "$CONFIG_FILE"
+    exec /app/carbon "$CONFIG_FILE"
 }
 
 main "$@"
