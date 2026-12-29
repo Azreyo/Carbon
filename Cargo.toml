@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["kernel"]
+# The SDK and the mods are built for WebAssembly from their own workspace
+exclude = ["sdk", "mods"]
 
 [workspace.package]
 version = "3.0.0-dev"

@@ -1,0 +1,37 @@
+# Mods are built for WebAssembly, apart from the kernel's workspace:
+#   cd mods && cargo build --release
+# The .wasm files land in mods/target/wasm32-unknown-unknown/release/.
+[workspace]
+resolver = "3"
+members = [
+    "hello",
+    "headers",
+    "tests/t_echo",
+    "tests/t_trap",
+    "tests/t_spin",
+    "tests/t_hog",
+    "tests/t_leak",
+    "tests/t_sawtooth",
+    "tests/t_badptr",
+    "tests/t_inject",
+    "tests/t_file",
+    "tests/t_badret",
+    "tests/t_nogrant",
+    "tests/t_badabi",
+    "tests/t_noexport",
+    "tests/t_badimport",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+carbon-mod = { path = "../sdk/carbon-mod" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

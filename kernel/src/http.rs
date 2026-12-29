@@ -22,6 +22,7 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use crate::config::Config;
 use crate::logging::Category;
+use crate::mods::host::ModHost;
 use crate::rate_limit::RateLimiter;
 use crate::route::{RouteTable, Target};
 use crate::services::proxy::Proxy;
@@ -51,6 +52,7 @@ pub struct Kernel {
     pub static_files: StaticFiles,
     pub rate_limiter: RateLimiter,
     pub proxy: Proxy,
+    pub mods: ModHost,
     /// Becomes true when the server is shutting down.
     pub stopping: watch::Receiver<bool>,
 }
@@ -372,6 +374,12 @@ pub async fn handle(
             kernel
                 .proxy
                 .forward(route, request, &conn, keep_alive)
+                .await
+        }
+        (None, Target::Mod(index)) => {
+            kernel
+                .mods
+                .handle(index, request, &kernel, &conn, keep_alive)
                 .await
         }
         (None, Target::Static) if upgrade => websocket::upgrade(&kernel, &conn, request),

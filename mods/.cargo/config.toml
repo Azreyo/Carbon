@@ -1,0 +1,6 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+[target.wasm32-unknown-unknown]
+# A mod's stack lives in its own memory; 128 KiB instead of the default 1 MiB
+rustflags = ["-C", "link-arg=-zstack-size=131072"]

@@ -4,6 +4,7 @@
 pub mod config;
 pub mod http;
 pub mod logging;
+pub mod mods;
 pub mod net;
 pub mod rate_limit;
 pub mod route;

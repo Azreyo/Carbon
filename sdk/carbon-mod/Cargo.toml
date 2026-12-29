@@ -1,0 +1,6 @@
+[package]
+name = "carbon-mod"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "SDK for writing Carbon mods (WebAssembly programs run by the Carbon kernel)"

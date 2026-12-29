@@ -1,0 +1,10 @@
+[package]
+name = "t_leak"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+carbon-mod = { workspace = true }

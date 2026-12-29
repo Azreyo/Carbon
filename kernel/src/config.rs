@@ -1,6 +1,7 @@
 //! server.conf: the same keys, defaults and validation as the C server
 //! (src/config_parser.c, src/server_config.c).
 
+use crate::mods::api::Caps;
 use std::path::Path;
 
 /// Log verbosity selected with `log_mode`.
@@ -23,6 +24,72 @@ pub struct ProxyRoute {
 }
 
 pub const PROXY_MAX_ROUTES: usize = 16;
+pub const MAX_MODS: usize = 32;
+pub const MAX_MOD_ROUTES: usize = 64;
+
+/// What happens to a mod instance whose memory looks like a leak.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeakAction {
+    /// Only log it.
+    Warn,
+    /// Log it and replace the instance with a fresh one.
+    Recycle,
+}
+
+/// The limits a mod runs under. The `mod_*` keys set them for every mod, or
+/// for one mod when the value starts with its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModLimits {
+    /// Most linear memory one instance may have, in bytes.
+    pub memory_limit: u64,
+    /// CPU time one request may use, in milliseconds.
+    pub cpu_ms: u32,
+    /// Instances kept per mod, which is also its concurrency; 0 = one per CPU.
+    pub instances: u32,
+    /// Requests after which an instance is replaced; 0 = never.
+    pub max_requests: u64,
+    pub leak_action: LeakAction,
+    /// Largest request body handed to the mod, in bytes.
+    pub max_body: u64,
+    /// Largest response body the mod may build, in bytes.
+    pub max_response: u64,
+    /// Most kernel memory holding the mod's request and response bodies at
+    /// one time, in bytes. Requests over it get a 503.
+    pub buffer_limit: u64,
+}
+
+impl Default for ModLimits {
+    fn default() -> Self {
+        ModLimits {
+            memory_limit: 16 << 20,
+            cpu_ms: 50,
+            instances: 0,
+            max_requests: 10_000,
+            leak_action: LeakAction::Recycle,
+            max_body: 1 << 20,
+            max_response: 1 << 20,
+            buffer_limit: 32 << 20,
+        }
+    }
+}
+
+/// One `mod = <name> <file.wasm>` line with everything that refers to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModConfig {
+    pub name: String,
+    pub path: String,
+    /// From `mod_allow = <name> <capability>[,<capability>...]`.
+    pub caps: Caps,
+    pub limits: ModLimits,
+}
+
+/// One `mod_route = <prefix> <name>` line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModRoute {
+    pub prefix: String,
+    /// Index into `Config::mods`.
+    pub module: usize,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -46,6 +113,8 @@ pub struct Config {
     pub proxy_timeout: u64,
     /// Largest request body (bytes) forwarded to a backend.
     pub proxy_max_body: u64,
+    pub mods: Vec<ModConfig>,
+    pub mod_routes: Vec<ModRoute>,
 }
 
 impl Default for Config {
@@ -68,6 +137,8 @@ impl Default for Config {
             proxy_routes: Vec::new(),
             proxy_timeout: 60,
             proxy_max_body: 10 * 1024 * 1024,
+            mods: Vec::new(),
+            mod_routes: Vec::new(),
         }
     }
 }
@@ -135,6 +206,11 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     let mut max_connections = Number::new("max_connections");
     let mut proxy_timeout = Number::new("proxy_timeout");
     let mut proxy_max_body = Number::new("proxy_max_body");
+    // Lines about mods refer to each other by name and may come in any order,
+    // so they are kept as written and put together after the loop.
+    let mut mod_routes: Vec<(String, usize)> = Vec::new();
+    let mut mod_allows: Vec<(String, usize)> = Vec::new();
+    let mut mod_limits: Vec<(String, String, usize)> = Vec::new();
 
     for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
         let number = index + 1;
@@ -211,6 +287,34 @@ fn parse(content: &[u8]) -> Result<Config, String> {
             }
             "proxy_timeout" => proxy_timeout.set(value, number),
             "proxy_max_body" => proxy_max_body.set(value, number),
+            "mod" => {
+                let (name, path) = two_words(value).ok_or_else(|| {
+                    format!("invalid mod on line {number}: expected \"<name> <file.wasm>\"")
+                })?;
+                if !valid_mod_name(name) {
+                    return Err(format!(
+                        "invalid mod name '{name}' on line {number}: use 1 to 32 of a-z, 0-9, _ and -"
+                    ));
+                }
+                if config.mods.iter().any(|m| m.name == name) {
+                    return Err(format!("mod '{name}' is defined twice (line {number})"));
+                }
+                if config.mods.len() >= MAX_MODS {
+                    return Err(format!("more than {MAX_MODS} mod lines (line {number})"));
+                }
+                config.mods.push(ModConfig {
+                    name: name.into(),
+                    path: path.into(),
+                    caps: Caps::default(),
+                    limits: ModLimits::default(),
+                });
+            }
+            "mod_route" => mod_routes.push((value.into(), number)),
+            "mod_allow" => mod_allows.push((value.into(), number)),
+            "mod_memory_limit" | "mod_cpu_ms" | "mod_instances" | "mod_max_requests"
+            | "mod_leak_action" | "mod_max_body" | "mod_max_response" | "mod_buffer_limit" => {
+                mod_limits.push((key.to_ascii_lowercase(), value.into(), number));
+            }
             _ => eprintln!("Warning: Unknown config option '{key}' on line {number}"),
         }
     }
@@ -225,7 +329,182 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     https_port.apply(&mut config.https_port, 1, 65535)?;
     max_threads.apply(&mut config.max_threads, 0, int_max)?;
     max_connections.apply(&mut config.max_connections, 0, int_max)?;
+    finish_mods(&mut config, &mod_routes, &mod_allows, &mod_limits)?;
     Ok(config)
+}
+
+/// Puts the lines about mods together once every line has been read.
+fn finish_mods(
+    config: &mut Config,
+    routes: &[(String, usize)],
+    allows: &[(String, usize)],
+    limits: &[(String, String, usize)],
+) -> Result<(), String> {
+    let index_of = |mods: &[ModConfig], name: &str, line: usize| {
+        mods.iter()
+            .position(|m| m.name == name)
+            .ok_or_else(|| format!("line {line} names the mod '{name}', which no mod line defines"))
+    };
+
+    // A limit without a mod name is the default for all mods...
+    let mut defaults = ModLimits::default();
+    for (key, value, line) in limits {
+        if two_words(value).is_none() {
+            set_mod_limit(&mut defaults, key, value, *line)?;
+        }
+    }
+    for module in &mut config.mods {
+        module.limits = defaults.clone();
+    }
+    // ...and one that starts with a name overrides it for that mod
+    for (key, value, line) in limits {
+        if let Some((name, value)) = two_words(value) {
+            let index = index_of(&config.mods, name, *line)?;
+            set_mod_limit(&mut config.mods[index].limits, key, value, *line)?;
+        }
+    }
+
+    for (value, line) in allows {
+        let (name, list) = two_words(value).ok_or_else(|| {
+            format!("invalid mod_allow on line {line}: expected \"<name> <capability>[,...]\"")
+        })?;
+        let index = index_of(&config.mods, name, *line)?;
+        let names: Vec<String> = list
+            .split(',')
+            .map(|word| trim(word).to_owned())
+            .filter(|word| !word.is_empty())
+            .collect();
+        let caps =
+            Caps::parse(&names).map_err(|error| format!("mod_allow on line {line}: {error}"))?;
+        let granted = &mut config.mods[index].caps;
+        granted.log |= caps.log;
+        granted.static_files |= caps.static_files;
+    }
+
+    for (value, line) in routes {
+        let (prefix, name) = two_words(value)
+            .filter(|(prefix, _)| prefix.starts_with('/'))
+            .ok_or_else(|| {
+                format!("invalid mod_route on line {line}: expected \"</prefix> <name>\"")
+            })?;
+        let module = index_of(&config.mods, name, *line)?;
+        let taken = config.mod_routes.iter().any(|route| route.prefix == prefix)
+            || config
+                .proxy_routes
+                .iter()
+                .any(|route| route.prefix == prefix);
+        if taken {
+            return Err(format!(
+                "the prefix {prefix} on line {line} already has a route"
+            ));
+        }
+        if config.mod_routes.len() >= MAX_MOD_ROUTES {
+            return Err(format!(
+                "more than {MAX_MOD_ROUTES} mod_route lines (line {line})"
+            ));
+        }
+        config.mod_routes.push(ModRoute {
+            prefix: prefix.into(),
+            module,
+        });
+    }
+    for module in &config.mods {
+        let limits = &module.limits;
+        // One body of the largest size must fit, or the mod could answer nobody
+        if limits.buffer_limit < limits.max_body.max(limits.max_response) {
+            return Err(format!(
+                "mod_buffer_limit of mod '{}' is smaller than its mod_max_body or mod_max_response",
+                module.name
+            ));
+        }
+    }
+    for (index, module) in config.mods.iter().enumerate() {
+        if !config.mod_routes.iter().any(|route| route.module == index) {
+            eprintln!(
+                "Warning: mod '{}' has no mod_route and gets no requests",
+                module.name
+            );
+        }
+    }
+    Ok(())
+}
+
+fn set_mod_limit(
+    limits: &mut ModLimits,
+    key: &str,
+    value: &str,
+    line: usize,
+) -> Result<(), String> {
+    let fail = |expected: &str| Err(format!("{key} on line {line} must be {expected}"));
+    let number = |min: u64, max: u64| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (min..=max).contains(n))
+    };
+    match key {
+        "mod_memory_limit" => match parse_size(value).filter(|n| (65536..=4 << 30).contains(n)) {
+            Some(bytes) => limits.memory_limit = bytes,
+            None => return fail("a size between 64K and 4G, such as 16M"),
+        },
+        "mod_max_body" => match parse_size(value).filter(|&n| n <= 1 << 30) {
+            Some(bytes) => limits.max_body = bytes,
+            None => return fail("a size of at most 1G, such as 1M"),
+        },
+        "mod_max_response" => match parse_size(value).filter(|&n| n <= 1 << 30) {
+            Some(bytes) => limits.max_response = bytes,
+            None => return fail("a size of at most 1G, such as 1M"),
+        },
+        "mod_buffer_limit" => match parse_size(value).filter(|n| (65536..=64 << 30).contains(n)) {
+            Some(bytes) => limits.buffer_limit = bytes,
+            None => return fail("a size between 64K and 64G, such as 32M"),
+        },
+        "mod_cpu_ms" => match number(1, 60_000) {
+            Some(ms) => limits.cpu_ms = ms as u32,
+            None => return fail("between 1 and 60000"),
+        },
+        "mod_instances" => match number(0, 1024) {
+            Some(count) => limits.instances = count as u32,
+            None => return fail("between 0 and 1024"),
+        },
+        "mod_max_requests" => match number(0, u64::MAX) {
+            Some(count) => limits.max_requests = count,
+            None => return fail("a number, 0 for no limit"),
+        },
+        "mod_leak_action" => match value.to_ascii_lowercase().as_str() {
+            "warn" => limits.leak_action = LeakAction::Warn,
+            "recycle" => limits.leak_action = LeakAction::Recycle,
+            _ => return fail("warn or recycle"),
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Splits "first rest" at the first run of spaces; None if there is no rest.
+fn two_words(value: &str) -> Option<(&str, &str)> {
+    let (first, rest) = value.split_once(is_space)?;
+    let rest = trim(rest);
+    (!first.is_empty() && !rest.is_empty()).then_some((first, rest))
+}
+
+fn valid_mod_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Reads a byte count with an optional K, M or G suffix (powers of 1024).
+fn parse_size(text: &str) -> Option<u64> {
+    let (digits, shift) = match text.as_bytes().last()?.to_ascii_uppercase() {
+        b'K' => (&text[..text.len() - 1], 10),
+        b'M' => (&text[..text.len() - 1], 20),
+        b'G' => (&text[..text.len() - 1], 30),
+        _ => (text, 0),
+    };
+    let number = digits.parse::<u64>().ok()?;
+    number.checked_mul(1 << shift)
 }
 
 /// The set C's `isspace` accepts; unlike `is_ascii_whitespace` it has `\x0B`.
@@ -378,6 +657,8 @@ mod tests {
             }],
             proxy_timeout: 5,
             proxy_max_body: 12,
+            mods: Vec::new(),
+            mod_routes: Vec::new(),
         };
         assert_eq!(config, expected);
     }
@@ -578,5 +859,102 @@ mod tests {
         let loaded = load(&path);
         assert!(std::fs::remove_file(&path).is_ok());
         assert_eq!(loaded.map(|c| c.port), Ok(81));
+    }
+
+    #[test]
+    fn mods_are_put_together_from_lines_in_any_order() {
+        let config = ok("mod_route = /hello/ hello\n\
+             mod_allow = hello log, static\n\
+             mod_memory_limit = hello 32M\n\
+             mod_cpu_ms = 20\n\
+             mod = hello mods/hello.wasm\n\
+             mod = other mods/other.wasm\n\
+             mod_route = /other other\n\
+             mod_route = /api/v2 hello\n\
+             mod_leak_action = other warn\n\
+             mod_max_body = 64K\n\
+             mod_instances = 4\n\
+             mod_max_requests = other 0\n");
+        assert_eq!(config.mods.len(), 2);
+        let hello = &config.mods[0];
+        assert_eq!(
+            (hello.name.as_str(), hello.path.as_str()),
+            ("hello", "mods/hello.wasm")
+        );
+        assert!(hello.caps.log && hello.caps.static_files);
+        assert_eq!(hello.limits.memory_limit, 32 << 20);
+        assert_eq!(hello.limits.cpu_ms, 20);
+        assert_eq!(hello.limits.leak_action, LeakAction::Recycle);
+        assert_eq!(hello.limits.max_requests, 10_000);
+        let other = &config.mods[1];
+        assert_eq!(other.caps, Caps::default());
+        assert_eq!(other.limits.memory_limit, 16 << 20);
+        assert_eq!(other.limits.cpu_ms, 20);
+        assert_eq!(other.limits.instances, 4);
+        assert_eq!(other.limits.max_body, 65536);
+        assert_eq!(other.limits.max_requests, 0);
+        assert_eq!(other.limits.leak_action, LeakAction::Warn);
+        let routes: Vec<(&str, usize)> = config
+            .mod_routes
+            .iter()
+            .map(|r| (r.prefix.as_str(), r.module))
+            .collect();
+        assert_eq!(routes, vec![("/hello/", 0), ("/other", 1), ("/api/v2", 0)]);
+    }
+
+    #[test]
+    fn mod_mistakes_are_fatal() {
+        assert!(err("mod = hello\n").contains("invalid mod on line 1"));
+        assert!(err("mod = Hello a.wasm\n").contains("invalid mod name"));
+        assert!(err("mod = a a.wasm\nmod = a b.wasm\n").contains("defined twice"));
+        assert!(err("mod_route = /x nobody\n").contains("which no mod line defines"));
+        assert!(err("mod = a a.wasm\nmod_route = x a\n").contains("invalid mod_route"));
+        assert!(
+            err("mod = a a.wasm\nmod_route = /x a\nmod_route = /x a\n")
+                .contains("already has a route")
+        );
+        assert!(
+            err("mod = a a.wasm\nproxy_pass = /x http://127.0.0.1:1\nmod_route = /x a\n")
+                .contains("already has a route")
+        );
+        assert!(
+            err("mod = a a.wasm\nmod_allow = a network\n").contains("unknown capability 'network'")
+        );
+        assert!(err("mod_allow = b log\n").contains("which no mod line defines"));
+        assert!(err("mod_memory_limit = 1K\n").contains("between 64K and 4G"));
+        assert!(err("mod_memory_limit = b 16M\n").contains("which no mod line defines"));
+        assert!(err("mod_cpu_ms = 0\n").contains("between 1 and 60000"));
+        assert!(err("mod_leak_action = panic\n").contains("warn or recycle"));
+        assert!(err("mod_max_body = 2G\n").contains("at most 1G"));
+        assert!(err("mod_max_response = 2G\n").contains("at most 1G"));
+        assert!(err("mod_buffer_limit = 1K\n").contains("between 64K and 64G"));
+        assert!(
+            err("mod = a a.wasm\nmod_route = /a a\nmod_max_body = 64M\n")
+                .contains("mod_buffer_limit of mod 'a' is smaller")
+        );
+        let config = ok(
+            "mod = a a.wasm\nmod_route = /a a\nmod_max_response = a 2M\n\
+                         mod_buffer_limit = 8M\n",
+        );
+        assert_eq!(config.mods[0].limits.max_response, 2 << 20);
+        assert_eq!(config.mods[0].limits.buffer_limit, 8 << 20);
+        let many: String = (0..=MAX_MODS)
+            .map(|i| format!("mod = m{i} m.wasm\n"))
+            .collect();
+        assert!(err(&many).contains("more than 32 mod lines"));
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("0"), Some(0));
+        assert_eq!(parse_size("1500"), Some(1500));
+        assert_eq!(parse_size("64k"), Some(65536));
+        assert_eq!(parse_size("16M"), Some(16 << 20));
+        assert_eq!(parse_size("2G"), Some(2 << 30));
+        assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("M"), None);
+        assert_eq!(parse_size("-1M"), None);
+        assert_eq!(parse_size("99999999999999999999G"), None);
+        assert_eq!(parse_size("18446744073709551615G"), None);
     }
 }

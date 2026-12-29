@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Black-box tests of the Carbon mod host: what a mod may do, and what a
+hostile mod cannot do to the server.
+
+Usage: tests/mod_test.py HOST PORT [--log FILE] [--pid PID]
+
+The server must run with the mods and routes that tests/mod_test.sh
+configures. --log is the server's output, --pid its process; checks that
+need one of them are skipped without it. Each check prints PASS/FAIL; the
+exit status is non-zero if any check failed.
+"""
+import argparse
+import http.client
+import itertools
+import os
+import socket
+import sys
+import threading
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("host")
+parser.add_argument("port", type=int)
+parser.add_argument("--log")
+parser.add_argument("--pid", type=int)
+ARGS = parser.parse_args()
+HOST, PORT = ARGS.host, ARGS.port
+TIMEOUT = 20.0
+MIB = 1 << 20
+MAX_BODY = 64 * 1024            # mod_max_body
+HOG_LIMIT = 4 * MIB             # mod_memory_limit of the hog mods
+LEAK_TOTAL = 50_000
+
+failures = []
+passed = 0
+
+
+def check(name, cond, detail=""):
+    global passed
+    status = "PASS" if cond else "FAIL"
+    print(f"[{status}] {name}" + (f" -- {detail}" if detail and not cond else ""), flush=True)
+    if cond:
+        passed += 1
+    else:
+        failures.append(name)
+
+
+def note(text):
+    print(f"       {text}", flush=True)
+
+
+# --- client ------------------------------------------------------------------
+# The server limits requests per client address, so on loopback every
+# connection comes from its own 127.x.y.z address.
+_sources = itertools.count()
+
+
+def next_source():
+    if not HOST.startswith("127."):
+        return None
+    n = next(_sources)
+    return (f"127.{1 + n // 62500}.{n // 250 % 250}.{n % 250 + 1}", 0)
+
+
+class Answer:
+    def __init__(self, status, headers, body, seconds=0.0, source=None):
+        self.status, self.headers, self.body = status, headers, body
+        self.seconds, self.source = seconds, source
+
+    def all(self, name):
+        return self.headers.get_all(name) or [] if self.headers else []
+
+    def get(self, name):
+        values = self.all(name)
+        return values[0] if values else None
+
+    def fields(self):
+        """The `name=value` lines at the start of a test mod's answer."""
+        head = self.body.split(b"\n\n", 1)[0].decode(errors="replace")
+        return dict(line.split("=", 1) for line in head.split("\n") if "=" in line)
+
+    def __str__(self):
+        return f"status {self.status}, body {self.body[:120]!r}"
+
+
+def request(method, path, headers=None, body=None, chunked=False):
+    source = next_source()
+    conn = http.client.HTTPConnection(HOST, PORT, timeout=TIMEOUT, source_address=source)
+    start = time.monotonic()
+    try:
+        headers = dict(headers or {}, Connection="close")
+        try:
+            conn.request(method, path, body=body, headers=headers, encode_chunked=chunked)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # refused before the body was read; the answer may still be there
+        response = conn.getresponse()
+        data = response.read()
+        return Answer(response.status, response.headers, data,
+                      time.monotonic() - start, source and source[0])
+    except (OSError, http.client.HTTPException) as error:
+        return Answer(-1, None, repr(error).encode(), time.monotonic() - start)
+    finally:
+        conn.close()
+
+
+def get(path, headers=None):
+    return request("GET", path, headers)
+
+
+def raw(payload):
+    """Sends bytes, returns everything the server sends until it closes."""
+    with socket.create_connection((HOST, PORT), timeout=TIMEOUT,
+                                  source_address=next_source()) as s:
+        s.sendall(payload)
+        data = b""
+        try:
+            while chunk := s.recv(65536):
+                data += chunk
+        except ConnectionResetError:
+            pass
+        return data
+
+
+def raw_request(method, path):
+    return raw(f"{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+
+
+def pipeline(path, count):
+    """`count` requests over keep-alive connections, 100 (the server's limit)
+    pipelined on each. Returns the statuses seen and the bodies in order."""
+    statuses, bodies = set(), []
+    one = f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
+    while count > 0:
+        batch = min(count, 100)
+        count -= batch
+        with socket.create_connection((HOST, PORT), timeout=TIMEOUT,
+                                      source_address=next_source()) as s:
+            s.sendall(one * batch)
+            reader = s.makefile("rb")
+            for _ in range(batch):
+                line = reader.readline()
+                if not line:
+                    statuses.add("closed early")
+                    break
+                statuses.add(int(line.split()[1]))
+                length = 0
+                while (header := reader.readline()) not in (b"\r\n", b""):
+                    name, _, value = header.partition(b":")
+                    if name.lower() == b"content-length":
+                        length = int(value)
+                bodies.append(reader.read(length))
+    return statuses, bodies
+
+
+# --- the server process and its log ------------------------------------------
+def log_lines():
+    if not ARGS.log:
+        return []
+    time.sleep(0.2)
+    with open(ARGS.log, "rb") as f:
+        return f.read().decode(errors="replace").split("\n")
+
+
+def log_has(*parts):
+    return any(all(p in line for p in parts) for line in log_lines())
+
+
+def rss():
+    with open(f"/proc/{ARGS.pid}/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
+def started():
+    """Start time of the server process, to tell it from a later one."""
+    try:
+        with open(f"/proc/{ARGS.pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[19]
+    except OSError:
+        return None
+
+
+# --- headers: a real mod on top of static files ------------------------------
+def test_headers():
+    a = get("/site/page.html")
+    check("headers: static page is served", a.status == 200 and b"mod test page" in a.body, a)
+    check("headers: X-Served-By is added", a.all("X-Served-By") == ["carbon"],
+          a.all("X-Served-By"))
+    check("headers: Cache-Control of .html is replaced, not duplicated",
+          a.all("Cache-Control") == ["no-store"], a.all("Cache-Control"))
+    check("headers: the kernel's ETag and type are kept",
+          a.get("ETag") and "text/html" in (a.get("Content-Type") or ""), a.headers)
+    a = get("/site/data.txt")
+    check("headers: other files keep the kernel's Cache-Control",
+          a.status == 200 and a.all("Cache-Control") == ["public, max-age=86400"]
+          and a.all("X-Served-By") == ["carbon"], a.all("Cache-Control"))
+    a = request("HEAD", "/site/page.html")
+    check("headers: HEAD has the headers and no body",
+          a.status == 200 and a.body == b"" and a.get("X-Served-By") == "carbon", a)
+    a = get("/site/missing.html")
+    check("headers: a declined 404 is still a 404", a.status == 404, a)
+    a = request("POST", "/site/page.html", body=b"x")
+    check("headers: POST that the mod declines gets 405",
+          a.status == 405 and a.get("Allow") == "GET, HEAD", a)
+    a = get("/index.html")
+    check("headers: paths outside the route are untouched",
+          a.status == 200 and not a.all("X-Served-By"), a.headers)
+    head = raw_request("GET", "/site/../server.conf")
+    check("headers: declining does not open path traversal",
+          head.startswith(b"HTTP/1.1 403") and b"mod_route" not in head, head[:100])
+    # Both name the file of /site/page.html, so the mod of /site must see them
+    for path in ("//site/page.html", "/%73ite/page.html"):
+        a = get(path)
+        check(f"headers: {path} does not slip past the route",
+              a.status != 200 or a.get("X-Served-By") == "carbon",
+              f"{a.status} without the mod's headers, Cache-Control {a.all('Cache-Control')}")
+
+
+# --- echo: what a mod sees of a request --------------------------------------
+def test_echo():
+    a = get("/echo")
+    f = a.fields()
+    check("echo: GET", a.status == 200 and f.get("method") == "GET" and f.get("path") == "/echo"
+          and f.get("query") == "" and f.get("body_len") == "0", a)
+    if a.source:
+        check("echo: client IP", f.get("ip") == a.source, f"{f.get('ip')} != {a.source}")
+    check("echo: default type is plain text, security headers are there",
+          a.get("Content-Type") == "text/plain; charset=utf-8"
+          and a.get("X-Content-Type-Options") == "nosniff", a.headers)
+    for method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS"):
+        a = request(method, "/echo", body=b"payload of " + method.encode())
+        check(f"echo: {method} with a body",
+              a.status == 200 and a.fields().get("method") == method
+              and a.body.endswith(b"\n\npayload of " + method.encode()), a)
+    a = get("/echo/a/b?x=1&y=%20z&empty=")
+    check("echo: sub-path and query string as sent",
+          a.fields().get("path") == "/echo/a/b"
+          and a.fields().get("query") == "x=1&y=%20z&empty=", a)
+    a = get("/echo?h=x-TeSt", {"X-Test": "Some Value"})
+    check("echo: header lookup ignores case", a.fields().get("header") == "Some Value", a)
+    a = get("/echo?h=x-absent", {"X-Test": "v"})
+    check("echo: missing header", a.fields().get("header") == "<missing>", a)
+    a = request("POST", "/echo", body=b"")
+    check("echo: empty body", a.status == 200 and a.fields().get("body_len") == "0", a)
+    binary = bytes(range(256)) * 4
+    a = request("POST", "/echo", body=binary)
+    check("echo: binary body", a.body.endswith(b"\n\n" + binary), a)
+    a = request("POST", "/echo", body=iter([b"chunk one, ", b"chunk two"]), chunked=True)
+    check("echo: chunked body", a.body.endswith(b"\n\nchunk one, chunk two"), a)
+    a = request("POST", "/echo", body=b"m" * MAX_BODY)
+    check("echo: body of exactly mod_max_body",
+          a.status == 200 and a.fields().get("body_len") == str(MAX_BODY)
+          and a.body.endswith(b"m" * MAX_BODY), a)
+    # Only the headers are sent: the announced length is enough to refuse
+    data = raw(f"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: {MAX_BODY + 1}\r\n\r\n"
+               .encode())
+    check("echo: one byte over mod_max_body gets 413", data.startswith(b"HTTP/1.1 413"),
+          data[:80])
+    chunk = b"%x\r\n" % (MAX_BODY + 1) + b"m" * (MAX_BODY + 1) + b"\r\n"
+    data = raw(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+               + chunk + b"0\r\n\r\n")
+    check("echo: chunked body over mod_max_body gets 413", data.startswith(b"HTTP/1.1 413"),
+          data[:80])
+    head, _, body = raw_request("HEAD", "/echo").partition(b"\r\n\r\n")
+    lengths = [int(line.split(b":")[1]) for line in head.lower().split(b"\r\n")
+               if line.startswith(b"content-length:")]
+    check("echo: HEAD has a Content-Length and no body",
+          head.startswith(b"HTTP/1.1 200") and body == b"" and len(lengths) == 1
+          and lengths[0] > 0, (head, body))
+    a = get("/echox")
+    check("route: /echox is not below /echo", a.status == 404, a)
+
+
+# --- crashes -----------------------------------------------------------------
+def test_trap():
+    before = [get("/trap").fields().get("served") for _ in range(2)]
+    check("trap: the same instance serves in turn", before == ["1", "2"], before)
+    a = get("/trap?panic")
+    check("trap: a panic gets 500", a.status == 500, a)
+    a = get("/trap")
+    check("trap: the next request gets a fresh instance",
+          a.status == 200 and a.fields().get("served") == "1", a)
+    a = get("/trap?recurse")
+    check("trap: endless recursion gets 500", a.status == 500, a)
+    a = get("/trap")
+    check("trap: and the mod works again", a.status == 200, a)
+    check("trap: other mods are unaffected", get("/echo").status == 200)
+    if ARGS.log:
+        check("trap: the crash is logged", log_has("[trap] crashed"))
+
+
+def test_breaker():
+    statuses = [get("/breaker?panic").status for _ in range(5)]
+    check("breaker: five crashes answer 500", statuses == [500] * 5, statuses)
+    a = get("/breaker")
+    check("breaker: then the mod is off: 503 with Retry-After: 5",
+          a.status == 503 and a.get("Retry-After") == "5", f"{a}, {a.all('Retry-After')}")
+    check("breaker: the same .wasm under another name still answers",
+          get("/trap").status == 200)
+    if ARGS.log:
+        check("breaker: the switch-off is logged", log_has("[breaker] keeps failing"))
+    time.sleep(5.5)
+    # After the pause the mod is tried with single requests
+    first = get("/breaker?panic")
+    second = get("/breaker")
+    check("breaker: one failed request after the pause switches the mod off again",
+          (first.status, second.status) == (500, 503), (first.status, second.status))
+    time.sleep(10.5)
+    statuses = [get("/breaker").status for _ in range(3)]
+    check("breaker: the mod answers again after the longer pause",
+          statuses == [200] * 3, statuses)
+
+
+def test_buffers():
+    # A request body is reserved in mod_buffer_limit (100K here) when its
+    # length is known: one client that stalls leaves no room for another
+    size = 60000
+    head = f"POST /tight HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n".encode()
+    with socket.create_connection((HOST, PORT), timeout=TIMEOUT,
+                                  source_address=next_source()) as stalled:
+        stalled.sendall(head + b"s" * 100)
+        time.sleep(0.3)
+        # Refused before the body is read, so only its start is sent
+        answer = raw(head + b"b" * 100).lower()
+        check("buffers: no room for a second body: 503 with Retry-After: 1",
+              answer.startswith(b"http/1.1 503") and b"retry-after: 1\r\n" in answer,
+              answer[:200])
+        check("buffers: a request without a body is still answered",
+              get("/tight").status == 200)
+    time.sleep(0.3)
+    a = request("POST", "/tight", body=b"b" * size)
+    check("buffers: the room is back when the stalled client is gone",
+          a.status == 200 and a.fields().get("body_len") == str(size), a)
+    if ARGS.log:
+        check("buffers: the refusal is logged", log_has("[tight] mod_buffer_limit reached"))
+
+    # A body sent in the smallest pieces is held once, not once per piece
+    if ARGS.pid:
+        before = rss()
+        clients = []
+        for _ in range(8):
+            s = socket.create_connection((HOST, PORT), timeout=TIMEOUT,
+                                         source_address=next_source())
+            s.sendall(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                      + b"1\r\nc\r\n" * (MAX_BODY - 1))
+            clients.append(s)
+        time.sleep(0.5)
+        grown = rss() - before
+        for s in clients:
+            s.close()
+        note(f"RSS growth with 8 bodies of {MAX_BODY - 1} one-byte chunks: {grown / MIB:.1f} MiB")
+        check("buffers: one-byte chunks cost about the body size (< 8 MiB for 8 clients)",
+              grown < 8 * MIB, f"{grown / MIB:.1f} MiB")
+
+
+def test_badret():
+    first = [get("/badret").body for _ in range(2)]
+    check("badret: a well-behaved request works", first == [b"1", b"2"], first)
+    a = get("/badret?bad")
+    check("badret: return value 7 gets 500", a.status == 500, a)
+    a = get("/badret")
+    check("badret: the next request works", a.status == 200, a)
+    # host.rs: "a broken answer costs one instance, which is thrown away"
+    check("badret: the instance with the broken answer is thrown away", a.body == b"1",
+          f"the instance counter is {a.body!r}, not b'1'")
+    for _ in range(4):
+        get("/badret?bad")
+    a = get("/badret")
+    # host.rs: "and a mod that keeps failing is switched off"
+    check("badret: five broken answers switch the mod off", a.status == 503, a)
+    if ARGS.log:
+        check("badret: the bad return value is logged", log_has("[badret]", "returned 7"))
+
+
+# --- CPU ---------------------------------------------------------------------
+def test_spin():
+    a = get("/spin?spin")
+    check("spin: an endless loop ends with 504", a.status == 504, a)
+    check("spin: after about mod_cpu_ms (50 ms), well under 2 s",
+          0.04 <= a.seconds < 2, f"{a.seconds:.3f} s")
+    note(f"spin ran {a.seconds * 1000:.0f} ms")
+    check("spin: the mod works afterwards", get("/spin").status == 200)
+
+    # More spinning requests than the machine has CPUs, each with 500 ms
+    spins = []
+    threads = [threading.Thread(target=lambda n=n: spins.append(get(f"/spin{n % 4 + 1}?spin")))
+               for n in range(16)]
+    for t in threads:
+        t.start()
+    time.sleep(0.15)
+    quick = []
+    others = [threading.Thread(target=lambda p=p: quick.append(get(p)))
+              for p in ["/index.html", "/echo"] * 20]
+    for t in others:
+        t.start()
+    for t in others:
+        t.join()
+    still_spinning = sum(t.is_alive() for t in threads)
+    for t in threads:
+        t.join()
+    slowest = max(q.seconds for q in quick)
+    note(f"16 spinning: slowest other request {slowest * 1000:.0f} ms, "
+         f"spins ended after up to {max(s.seconds for s in spins) * 1000:.0f} ms")
+    check("spin: 40 other requests are answered while 16 requests spin",
+          all(q.status == 200 for q in quick) and still_spinning > 0,
+          f"{[q.status for q in quick]}, {still_spinning} still spinning")
+    check("spin: and quickly (under 250 ms)", slowest < 0.25, f"{slowest:.3f} s")
+    check("spin: all 16 end with 504",
+          len(spins) == 16 and all(s.status == 504 for s in spins), [s.status for s in spins])
+
+    for mode, what in (("host", "a loop of kernel calls"),
+                       ("scan", "a loop of expensive kernel calls")):
+        a = get(f"/spin_{mode}?{mode}")
+        note(f"{what} ran {a.seconds * 1000:.0f} ms")
+        check(f"spin: {what} is stopped too", a.status == 504 and a.seconds < 2,
+              f"{a}, {a.seconds:.3f} s")
+    if ARGS.log:
+        check("spin: the timeout is logged", log_has("[spin] stopped", "mod_cpu_ms"))
+
+
+# --- memory ------------------------------------------------------------------
+def test_hog():
+    before = rss() if ARGS.pid else 0
+    got = {}
+    bad = []
+    for n in range(1, 7):
+        for mode in ("alloc", "small", "grow", "alloc"):
+            a = get(f"/hog{n}?{mode}")
+            size = int(a.fields().get("bytes", -1)) if a.status == 200 else -1
+            if not 0 < size < HOG_LIMIT:
+                bad.append((n, mode, str(a)))
+            got.setdefault(mode, set()).add(size)
+    for mode in ("alloc", "small", "grow"):
+        note(f"hog {mode}: {sorted(got[mode])} bytes of {HOG_LIMIT}")
+    check("hog: every allocation stops below the limit", not bad, bad[:3])
+    check("hog: each request starts with a fresh instance (same amount every time)",
+          all(len(sizes) == 1 for sizes in got.values()), got)
+    if ARGS.pid:
+        grown = rss() - before
+        note(f"RSS growth after 24 hog requests: {grown / MIB:.1f} MiB")
+        # The kernel's own records are a bit per block, so 250 000 small blocks
+        # cost the server next to nothing beyond the mod's 4 MiB
+        check("hog: server memory stays bounded (< 32 MiB growth)", grown < 32 * MIB,
+              f"{grown / MIB:.1f} MiB")
+    more = [get("/hog1?alloc").status for _ in range(4)]
+    check("hog: reaching the limit costs the instance, the mod stays on",
+          more == [200] * 4, more)
+    if ARGS.log:
+        check("hog: reaching the limit is logged", log_has("[hog1] reached mod_memory_limit"))
+
+
+def leak_reports(mod):
+    return [line for line in log_lines() if f"[{mod}] LEAK_SUSPECT" in line]
+
+
+def test_leak():
+    pipeline("/leak", 100)
+    before = rss() if ARGS.pid else 0
+    total, statuses = 100, set()
+    while total < 10_000 and not leak_reports("leak"):
+        seen, _ = pipeline("/leak", 100)
+        statuses |= seen
+        total += 100
+    reports = leak_reports("leak")
+    if ARGS.log:
+        note(f"leak reported after about {total} requests")
+        check("leak: LEAK_SUSPECT is logged", bool(reports), f"not within {total} requests")
+        check("leak: the report names the 48 byte blocks",
+              bool(reports) and "blocks of 48 bytes" in reports[0], reports[:1])
+        check("leak: the instance is replaced",
+              bool(reports) and "the instance is replaced" in reports[0], reports[:1])
+    a = get("/leak")
+    total += 1
+    check("leak: the mod still answers, from a new instance",
+          a.status == 200 and int(a.fields().get("served", 0)) < total, a)
+    seen, _ = pipeline("/leak", LEAK_TOTAL - total)
+    statuses |= seen
+    check(f"leak: all of {LEAK_TOTAL} requests are answered with 200", statuses == {200},
+          statuses)
+    if ARGS.pid:
+        grown = rss() - before
+        note(f"RSS growth over {LEAK_TOTAL} leaking requests: {grown / MIB:.1f} MiB")
+        check("leak: server memory stays small (< 20 MiB growth)", grown < 20 * MIB,
+              f"{grown / MIB:.1f} MiB")
+    if ARGS.log:
+        note(f"{len(leak_reports('leak'))} reports in total")
+
+
+def test_leak_warn():
+    statuses, bodies = pipeline("/leakwarn", 6000)
+    check("leakwarn: 6000 requests, one instance (mod_leak_action = warn)",
+          statuses == {200} and bodies[-1] == b"served=6000\n", (statuses, bodies[-1:]))
+    if ARGS.log:
+        reports = leak_reports("leakwarn")
+        check("leakwarn: the leak is reported and nothing is done",
+              bool(reports) and "nothing is done" in reports[0], reports[:1])
+
+
+def test_sawtooth():
+    before = rss() if ARGS.pid else 0
+    statuses, bodies = pipeline("/sawtooth", LEAK_TOTAL)
+    cached = [int(b.split(b"cached=")[1]) for b in bodies if b"cached=" in b]
+    check(f"sawtooth: {LEAK_TOTAL} requests, the cache fills and empties",
+          statuses == {200} and max(cached) == 1500 and cached.count(1) > 10,
+          (statuses, len(cached)))
+    check("sawtooth: one instance served them all",
+          bodies[-1].startswith(f"served={LEAK_TOTAL} ".encode()), bodies[-1])
+    if ARGS.pid:
+        grown = rss() - before
+        check("sawtooth: server memory stays small (< 20 MiB growth)", grown < 20 * MIB,
+              f"{grown / MIB:.1f} MiB")
+    if ARGS.log:
+        reports = leak_reports("sawtooth")
+        check("sawtooth: never reported as a leak", not reports, reports[:2])
+
+
+# --- bad arguments -----------------------------------------------------------
+BAD_BUFFER_CALLS = (
+    "req_method req_path req_query req_client_ip req_header_name req_header_buf req_body "
+    "resp_header_name resp_header_value resp_body resp_file random log").split()
+BADPTR_EXPECTED = {f"{call}.{label}": -1 for call in BAD_BUFFER_CALLS
+                   for label in ("far", "edge", "hugelen", "farhuge", "farzero")}
+BADPTR_EXPECTED.update({
+    "req_body.offset": -4, "req_header.badname": -4, "req_header.absent": -2,
+    "req_method.cap0": 3, "resp_status.negative": -4, "resp_status.min": -4,
+    "random.toolong": -3, "log.level": -4,
+    "mem_alloc.scope": 0, "mem_alloc.huge": 0, "mem_alloc.huge_request": 0,
+    "mem_free.null": 0, "mem_free.never": -4, "mem_free.far": -4,
+    "mem_realloc.never": 0, "mem_realloc.far": 0, "mem_alloc.ok": 1,
+    "mem_free.interior": -4, "mem_realloc.huge": 0, "mem_free.first": 0,
+    "mem_free.double": -4, "mem_realloc.freed": 0,
+})
+
+
+def test_badptr():
+    a = get("/badptr")
+    got = {k: int(v) for k, v in a.fields().items()}
+    check("badptr: the mod survives every bad call", a.status == 200, a)
+    wrong = {k: (got.get(k), v) for k, v in BADPTR_EXPECTED.items() if got.get(k) != v}
+    check(f"badptr: all {len(BADPTR_EXPECTED)} calls return the right code", not wrong,
+          f"(got, expected): {dict(list(wrong.items())[:8])}")
+    check("badptr: nothing of the bad calls reaches the response",
+          len(a.body.splitlines()) == len(BADPTR_EXPECTED) and not a.all("x-bad")
+          and b"\0" not in a.body, a)
+    again = [get("/badptr").status for _ in range(8)]
+    check("badptr: refused calls are not failures", again == [200] * 8, again)
+
+
+# --- injection and limits ----------------------------------------------------
+def test_inject():
+    data = raw_request("GET", "/inject?headers")
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.lower().split(b"\r\n")
+    names = [line.split(b":")[0] for line in lines[1:]]
+    report = dict(line.rsplit("=", 1) for line in body.decode().split("\n") if "=" in line)
+    wrong = {k: v for k, v in report.items() if v != "-4"}
+    check("inject: CR, LF, NUL, bad names, reserved headers and bad statuses get -4",
+          len(report) == 25 and not wrong, f"{len(report)} results, not -4: {wrong}")
+    check("inject: exactly one response comes back, with status 200",
+          data.count(b"HTTP/1.1 ") == 1 and lines[0].startswith(b"http/1.1 200"), head)
+    check("inject: no injected header",
+          not any(n.startswith((b"x-injected", b"x-a", b"x-b")) for n in names)
+          and b"x-injected" not in head.lower(), head)
+    check("inject: framing headers are the kernel's alone",
+          names.count(b"content-length") == 1 and names.count(b"date") == 1
+          and names.count(b"connection") == 1 and b"connection: close" in lines
+          and not {b"transfer-encoding", b"upgrade", b"te", b"trailer", b"keep-alive",
+                   b"proxy-connection"} & set(names)
+          and b"content-length: %d" % len(body) in lines, head)
+
+    a = get("/inject?value")
+    check("inject: header value of 8192 bytes is accepted, 8193 gets -3",
+          a.fields() == {"value8192": "0", "value8193": "-3"}
+          and len(a.get("x-long") or "") == 8192 and not a.all("x-longer"), a)
+    a = get("/inject?name")
+    check("inject: header name of 256 bytes is accepted, 257 gets -3",
+          a.fields() == {"name256": "0", "name257": "-3"} and a.get("x" * 256) == "1", a)
+    a = get("/inject?total")
+    check("inject: headers stop at 32 KiB in all",
+          a.fields() == {"accepted": "3", "small_after": "0"}
+          and len(a.get("x-big-2") or "") == 8192 and not a.all("x-big-3"), a.fields())
+    a = get("/inject?count")
+    check("inject: 64 headers are accepted, the 65th gets -3",
+          a.fields() == {"accepted": "64", "header65": "-3"}
+          and a.get("x-n-63") == "1" and not a.all("x-n-64"), a)
+    a = get("/inject?body")
+    check("inject: the body stops at mod_max_response (8 MiB here)",
+          a.status == 200 and len(a.body) == 8 * MIB and a.get("x-report") == "8,-3",
+          f"{a.status}, {len(a.body)} bytes, x-report {a.get('x-report')}")
+    a = get("/inject?log")
+    check("inject: 32 log lines per request, the rest get -3",
+          a.fields() == {"bad_level": "-4", "newline": "0", "accepted": "31",
+                         "line33": "-3", "line34": "-3"}, a)
+    if ARGS.log:
+        lines = log_lines()
+        written = [line for line in lines if "[inject] says: flood" in line]
+        check("inject: only 32 lines reach the log", len(written) == 32, len(written))
+        forged = [line for line in lines
+                  if "FORGED" in line and "[MOD] [inject] says: flood" not in line]
+        check("inject: a mod cannot forge a log line with a newline", not forged, forged[:2])
+        own = [line for line in lines if "[MOD] [inject] " in line]
+        check("inject: every line a mod writes is marked as the mod's words",
+              own and all("[MOD] [inject] says: " in line for line in own), own[:2])
+
+
+# --- resp_file ---------------------------------------------------------------
+def test_file():
+    page = get("/index.html").body
+    a = get("/file?p=/index.html")
+    check("file: an existing file is served instead of the mod's body",
+          a.status == 200 and a.body == page and a.get("X-From-Mod") == "file"
+          and "text/html" in (a.get("Content-Type") or ""), a)
+    for status in (404, 201, 503):
+        a = get(f"/file?p=/index.html&s={status}")
+        check(f"file: with status {status}", a.status == status and a.body == page, a)
+    for status in (204, 205, 206, 304):
+        a = get(f"/file?p=/index.html&s={status}")
+        check(f"file: status {status} has no body to carry a file: served as 200",
+              a.status == 200 and a.body == page, a)
+    etag = get("/file?p=/index.html").get("ETag")
+    a = get("/file?p=/index.html&s=404", {"If-None-Match": etag or ""})
+    check("file: the mod's status holds for a conditional request too",
+          a.status == 404 and a.body == page, a)
+    a = request("HEAD", "/file?p=/index.html")
+    check("file: HEAD", a.status == 200 and a.body == b""
+          and a.get("Content-Length") == str(len(page)), f"{a}, {a.get('Content-Length')}")
+    a = get("/file?p=/no-such-file&s=200")
+    check("file: a missing file is 404 whatever status the mod set", a.status == 404, a)
+    for path in ("/../secret.txt", "/../../../../etc/passwd", "../secret.txt",
+                 "/subdir/../../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt",
+                 "/.%2e/secret.txt", "/%2e%2e%2fsecret.txt", "//etc/passwd",
+                 "/..\\secret.txt", "file:///etc/passwd", "http://x/../secret.txt",
+                 "/escape.txt", ""):
+        a = get(f"/file?p={path}&s=200")
+        # A path that does not start with "/" is refused at the call (-4), and
+        # the mod then answers on its own; the others are refused by the kernel
+        refused = a.status in (400, 403, 404) or b"resp_file: Invalid" in a.body
+        check(f"file: traversal refused: {path!r}",
+              refused and b"TOPSECRET" not in a.body and b"root:" not in a.body, a)
+
+
+def main():
+    start = time.monotonic()
+    first = started() if ARGS.pid else None
+    for test in (test_headers, test_echo, test_buffers, test_trap, test_breaker, test_badret, test_spin,
+                 test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
+                 test_sawtooth):
+        try:
+            test()
+        except Exception as error:  # a dead server must not hide the other checks
+            check(f"{test.__name__} ran to the end", False, repr(error))
+    a = get("/index.html")
+    check("end: static files are still served", a.status == 200 and b"<html" in a.body.lower(), a)
+    if ARGS.pid:
+        check("end: it is still the same server process",
+              first is not None and started() == first)
+    if ARGS.log:
+        panics = [line for line in log_lines() if "panicked at" in line]
+        check("end: the kernel never panicked", not panics, panics[:2])
+    print(f"\n{passed} passed, {len(failures)} failed in {time.monotonic() - start:.1f} s")
+    for name in failures:
+        print(f"  failed: {name}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

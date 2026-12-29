@@ -5,6 +5,7 @@ use std::sync::Arc;
 use carbon::config;
 use carbon::http::Kernel;
 use carbon::logging::{self, Category};
+use carbon::mods::host::ModHost;
 use carbon::rate_limit::RateLimiter;
 use carbon::route::RouteTable;
 use carbon::services::proxy::Proxy;
@@ -89,12 +90,21 @@ fn run(config: config::Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Starts one instance of every mod; a mod that cannot run stops the start
+    let mods = match runtime.block_on(ModHost::new(&config)) {
+        Ok(mods) => mods,
+        Err(message) => {
+            log_error!(Category::Mod, "{message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let kernel = Arc::new(Kernel {
         routes: RouteTable::new(&config),
         static_files,
         rate_limiter,
         proxy,
+        mods,
         stopping,
         config,
     });
