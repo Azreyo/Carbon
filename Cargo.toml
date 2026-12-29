@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["kernel"]
+
+[workspace.package]
+version = "3.0.0-dev"
+edition = "2024"
+rust-version = "1.101"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true
+overflow-checks = true

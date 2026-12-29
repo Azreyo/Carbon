@@ -8,6 +8,8 @@ set -eu
 WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# CARBON_SERVER selects the binary under test (default: the C build)
+SERVER="${CARBON_SERVER:-$ROOT/server}"
 HTTP_PORT="${CARBON_TEST_PORT:-18080}"
 HTTPS_PORT="${CARBON_TEST_HTTPS_PORT:-18443}"
 RUN_DIR="$(mktemp -d)"
@@ -47,7 +49,7 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 # shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
-$WRAPPER "$ROOT/server" server.conf > server.out 2>&1 &
+$WRAPPER "$SERVER" server.conf > server.out 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 300); do
     if python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $HTTPS_PORT), timeout=1).close()" 2>/dev/null; then break; fi

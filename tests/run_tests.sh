@@ -12,6 +12,8 @@ MODE="${1:-smoke}"
 WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# CARBON_SERVER selects the binary under test (default: the C build)
+SERVER="${CARBON_SERVER:-$ROOT/server}"
 PORT="${CARBON_TEST_PORT:-18080}"
 BACKEND_PORT="${CARBON_TEST_BACKEND_PORT:-18081}"
 RUN_DIR="$(mktemp -d)"
@@ -57,7 +59,7 @@ for _ in $(seq 1 50); do
 done
 
 # shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
-$WRAPPER "$ROOT/server" server.conf > server.out 2>&1 &
+$WRAPPER "$SERVER" server.conf > server.out 2>&1 &
 SERVER_PID=$!
 
 # Wait for the listener (a server under valgrind takes several seconds)
@@ -70,7 +72,7 @@ status=0
 if [ "$MODE" = stress ]; then
     # Memory use is only meaningful for a plain build: sanitizers and valgrind
     # keep freed memory in quarantine.
-    if [ -n "$WRAPPER" ] || grep -q "__asan_init\|__tsan_init" "$ROOT/server"; then
+    if [ -n "$WRAPPER" ] || grep -q "__asan_init\|__tsan_init" "$SERVER"; then
         RSS_ARGS="--max-rss-growth-mb 0"
     else
         RSS_ARGS=""
