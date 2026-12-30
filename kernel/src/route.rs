@@ -97,6 +97,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 1,
             path: String::new(),
+            upstream: None,
         };
         let module = |prefix: &str, module| ModRoute {
             prefix: prefix.into(),

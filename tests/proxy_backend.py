@@ -3,8 +3,11 @@
 
 Usage: tests/proxy_backend.py PORT   (binds 127.0.0.1)
 
-Every response carries "X-Test-Backend: 1". Endpoints:
+Every response carries "X-Test-Backend: 1" and "X-Backend-Port: PORT".
+Endpoints:
   GET /ping            200 "pong"
+  GET /health          200 "ok", or 503 "sick" between /sick and /well
+  GET /sick, /well     make /health fail, or pass again
   ANY /echo            200 JSON {method, path, headers, body}
   GET /chunked         chunked response, content is CHUNKED_PARTS joined
   GET /close           no Content-Length, body ends when the connection closes
@@ -44,6 +47,7 @@ class Handler(BaseHTTPRequestHandler):
             f"HTTP/1.1 {code} {self.responses.get(code, ('',))[0]}\r\n".encode("latin-1")
         )
         self.wfile.write(b"X-Test-Backend: 1\r\n")
+        self.wfile.write(f"X-Backend-Port: {self.server.server_port}\r\n".encode("latin-1"))
         for k, v in headers:
             self.wfile.write(f"{k}: {v}\r\n".encode("latin-1"))
         self.wfile.write(b"\r\n")
@@ -102,6 +106,12 @@ class Handler(BaseHTTPRequestHandler):
             self._simple(405, b"method not allowed")
         elif path == "/ping":
             self._simple(200, b"pong")
+        elif path == "/health":
+            sick = getattr(self.server, "sick", False)
+            self._simple(503 if sick else 200, b"sick" if sick else b"ok")
+        elif path in ("/sick", "/well"):
+            self.server.sick = path == "/sick"
+            self._simple(200, b"noted")
         elif path == "/chunked":
             self._head(200, [("Content-Type", "text/plain"), ("Transfer-Encoding", "chunked")])
             if self.command != "HEAD":

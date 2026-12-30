@@ -164,6 +164,19 @@ In a `proxy_pass` line the prefix starts with `/`, is at most 127 bytes and cont
 `#`. The URL is at most 299 bytes, the host at most 127 bytes and the path at most 127 bytes. The
 path contains no `?` or `#`. The scheme must be `http`.
 
+### Backend group keys
+
+| Key | Values | Default | Meaning |
+|---|---|---|---|
+| `upstream` | `<name> <host[:port]> ...` | none | A group of backends. Lines with the same name add backends. At most 16 groups of at most 16 backends. The port defaults to 80. |
+| `upstream_policy` | `[<name>] round_robin` or `least_connections` | `round_robin` | How the group spreads requests. |
+| `upstream_check` | `[<name>] <path>` or `off` | `off` | Path of the periodic health check. |
+
+The name is 1 to 32 of `a-z`, `0-9`, `_` and `-`. A `proxy_pass` whose URL has the name as its
+host, without a port, sends its requests to the group: `proxy_pass = /api/ http://app/`. An
+`upstream_policy` or `upstream_check` line without a name applies to every group. See
+[Backend groups](#backend-groups).
+
 ### WebSocket
 
 | Key | Values | Default | Meaning |
@@ -210,6 +223,11 @@ The following stop the server from starting.
   last value of a key is checked. Every `mod_*` line is checked.
 - `sandbox` has a value other than those listed.
 - A `proxy_pass` line is malformed, or there are more than 16.
+- An `upstream` line is malformed or names no backend, or there are more than 16 groups or more
+  than 16 backends in a group.
+- An `upstream_policy` or `upstream_check` line has an unknown value or names a group that no
+  `upstream` line defines.
+- A `proxy_pass` names a group and gives a port.
 - A `mod` line is malformed, a name is invalid or defined twice, or there are more than 32.
 - A `mod_route`, `ws_route`, `mod_allow` or per-mod limit line names a mod that no `mod` line
   defines.
@@ -421,6 +439,44 @@ Requests below a `proxy_pass` prefix are forwarded to the backend over plain HTT
 exchange uses a new backend connection. Bodies are passed through in pieces in both directions.
 Backend names are resolved once, at startup, to an IPv4 address.
 
+### Backend groups
+
+A route can spread its requests over a group of backends:
+
+```
+upstream = app 10.0.0.11:3000 10.0.0.12:3000 10.0.0.13:3000
+upstream_policy = app least_connections
+upstream_check = app /health
+proxy_pass = /api/ http://app/
+```
+
+| Policy | Choice |
+|---|---|
+| `round_robin` | Each backend in turn. |
+| `least_connections` | The backend with the fewest requests in flight; among equals, in turn. |
+
+Requests of one client are not kept on one backend.
+
+**Failover.** If the chosen backend does not accept the connection, the request goes to the next
+backend of the group, until one accepts or every backend has been tried. In a group of more than
+one backend a connection attempt has 2 seconds; all attempts together have `proxy_timeout`. A
+request is never sent twice: once a backend has accepted the connection, a failure is answered
+with 502 or 504.
+
+**Backends that do not connect.** A backend that refused a connection or did not accept it in
+time gets no requests for 10 seconds. Then one request tries it. If it connects, it is back in the
+group; if not, it is left out for another 10 seconds.
+
+**Health checks.** With `upstream_check`, every backend of the group is asked for the path every 5
+seconds: `GET <path>` with `Host: <host:port>`. A status from 200 to 399 within 2 seconds passes.
+A backend that fails gets no requests until a check passes. Without `upstream_check` only
+connection failures take a backend out.
+
+If every backend of a group is out, requests are still tried on them, so that the group recovers
+without waiting for a timer.
+
+The log names each backend that goes out or comes back.
+
 ### Path rewriting
 
 If the URL of the route has no path, the request target is forwarded unchanged. If it has a path,
@@ -451,8 +507,8 @@ The kernel removes hop-by-hop headers and the headers named in `Connection`. It 
 | 413 | Body larger than `proxy_max_body`. |
 | 414 | Target longer than 2048 bytes. |
 | 417 | `Expect` other than `100-continue`. |
-| 502 | The backend cannot be reached or its response cannot be used. |
-| 504 | The backend does not connect, take data or answer in time. |
+| 502 | No backend can be reached, or the response cannot be used. |
+| 504 | No backend connects in time, or the backend does not take data or answer in time. |
 
 These responses carry the security headers and close an HTTP/1.x connection.
 
@@ -584,7 +640,7 @@ itself, for the case of a flaw in the server or one of its libraries.
 | Area | Mechanism | Allowed |
 |---|---|---|
 | Files | Landlock | Reading below the web root. Creating, writing, truncating and removing files in the log directory. No program execution. |
-| Network | Landlock | Listening on `port` (and `https_port` with `use_https`). Connecting to the port numbers of the `proxy_pass` backends. |
+| Network | Landlock | Listening on `port` (and `https_port` with `use_https`). Connecting to the port numbers of the `proxy_pass` backends, including those of every `upstream` in use. |
 | System calls | seccomp | A fixed list. Other calls fail with `EPERM`. Sockets are limited to TCP, plus local socket pairs. No new executable memory. |
 | Privileges and signals | Landlock, seccomp | No new privileges. No signals to processes outside the sandbox. |
 
@@ -674,6 +730,10 @@ the console and tries again on later lines.
 | Unread body discarded after a proxy error | 1 MiB | `DRAIN_MAX` |
 | Forwarded target | 2048 bytes | `TARGET_MAX` |
 | Proxy routes | 16 | `PROXY_MAX_ROUTES` |
+| Backend groups, backends in a group | 16 each | `MAX_UPSTREAMS`, `MAX_UPSTREAM_SERVERS` |
+| Connection attempt in a group of several backends | 2 s | `CONNECT_TRY` |
+| Backend left out after a failed connection | 10 s | `DOWN_TIME` |
+| Health check interval, time for an answer | 5 s, 2 s | `CHECK_INTERVAL`, `CHECK_TIMEOUT` |
 | WebSocket frame and message | 1 MiB | `MAX_FRAME_PAYLOAD`, `MAX_MESSAGE_SIZE` |
 | WebSocket message, first byte to last | 30 s | `MESSAGE_TIMEOUT` |
 | Unfinished WebSocket message held for free | 16 KiB | `UNFINISHED_FREE` |
@@ -749,6 +809,7 @@ process and checks what it can still do.
 | `tests/run_tests.sh` | `smoke_test.py` and `slow_client_test.py` against a server on a scratch port |
 | `tests/tls_test.sh` | HTTPS, HTTP/2 and WebSocket over TLS with a self-signed certificate |
 | `tests/mod_test.sh` | `mod_test.py`, rejection of bad mods, and mods over HTTPS and HTTP/2 |
+| `tests/lb_test.py` | Backend groups: round robin, failover, least connections, health checks |
 | `tests/run_tests.sh stress` | `stress_test.py`, only with the `stress` argument |
 
 `run_tests.sh` and `tls_test.sh` test `target/release/carbon` unless `CARBON_SERVER` names another
@@ -789,6 +850,7 @@ same configuration keys, plus `sandbox` and the mod keys. Behaviour differs as f
 | WebSocket and the rate limit | Messages count as requests. An unfinished message has 30 seconds. |
 | Worker threads | `max_threads = 0` means one per CPU. |
 | Sandbox | The process confines itself (`sandbox`). |
+| Backend groups | `upstream` groups with failover and health checks. |
 | Extensions | Mods. |
 
 ---

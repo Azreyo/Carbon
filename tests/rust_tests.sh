@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the server and the mods, then runs the black-box suites against
-# them: run_tests.sh, tls_test.sh and the mod suite.
+# them: run_tests.sh, tls_test.sh, the mod suite and the backend group suite.
 #
 # Usage: tests/rust_tests.sh [stress]
 #   stress   also run the load test (tests/run_tests.sh stress)
@@ -29,6 +29,7 @@ if [ "${1:-}" = stress ]; then
     run "$ROOT/tests/run_tests.sh" stress
 fi
 run "$ROOT/tests/mod_test.sh"
+run "$ROOT/tests/lb_test.py"
 
 echo
 if [ "$status" -eq 0 ]; then echo "all suites passed"; else echo "suites FAILED"; fi

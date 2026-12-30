@@ -127,6 +127,11 @@ fn run(config: config::Config) -> ExitCode {
         fatal!(quiet, Category::Mod, "{message}");
         return ExitCode::FAILURE;
     }
+    {
+        // The health checks of backend groups are tasks
+        let _runtime = runtime.enter();
+        proxy.start();
+    }
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let kernel = Arc::new(Kernel {
         routes: RouteTable::new(&config),
@@ -159,7 +164,18 @@ fn enter_sandbox(config: &config::Config, web_root: &Path) -> Result<(), String>
         read: vec![web_root.to_owned()],
         write: log_dir(config),
         listen: vec![config.port],
-        connect: config.proxy_routes.iter().map(|r| r.port).collect(),
+        connect: config
+            .proxy_routes
+            .iter()
+            .flat_map(|route| match route.upstream {
+                Some(index) => config.upstreams[index]
+                    .servers
+                    .iter()
+                    .map(|server| server.1)
+                    .collect(),
+                None => vec![route.port],
+            })
+            .collect(),
     };
     if config.use_https {
         plan.listen.push(config.https_port);

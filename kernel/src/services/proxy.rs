@@ -6,13 +6,17 @@
 //! exchange. No body is buffered as a whole: the request body is pumped by a
 //! task of its own, the response body is pulled by the client connection.
 
+use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures_util::future::join_all;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Uri, Version, request};
 use http_body::{Body as HttpBody, Frame};
@@ -21,15 +25,26 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::ext::ReasonPhrase;
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, Sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, Sleep, timeout};
 
-use crate::config::{Config, ProxyRoute};
+use crate::config::{Balance, Config, ProxyRoute};
 use crate::http::{Body, Conn, RequestInfo, add_connection_headers, empty, status_response};
 use crate::logging::Category;
 use crate::{log_info, log_warn};
+
+/// A connection attempt has this long when the group has another backend to
+/// turn to; a backend alone has `proxy_timeout`.
+const CONNECT_TRY: Duration = Duration::from_secs(2);
+/// A backend that did not connect gets no requests for this long.
+const DOWN_TIME: Duration = Duration::from_secs(10);
+/// How often a group with `upstream_check` asks its backends, and how long
+/// an answer may take.
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Time a client may take to send more of its request body.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -488,6 +503,7 @@ struct Relay {
     stalled: Pin<Box<Sleep>>,
     waiting: bool,
     _upstream: Upstream,
+    _flight: InFlight,
 }
 
 impl HttpBody for Relay {
@@ -526,13 +542,222 @@ impl HttpBody for Relay {
     }
 }
 
+/// One backend of a group.
+struct Server {
+    /// `host:port` as configured, for the log and the `Host` of a check.
+    name: String,
+    addr: SocketAddr,
+    /// Requests it is serving or about to serve.
+    active: AtomicUsize,
+    health: Mutex<Health>,
+}
+
+#[derive(Default)]
+struct Health {
+    /// Refused a connection: no requests until then, and then one to try it.
+    down_until: Option<Instant>,
+    /// Its last health check failed.
+    failing: bool,
+}
+
+/// The backends a route spreads its requests over. A route to one backend is
+/// a group of one.
+struct Group {
+    name: String,
+    servers: Vec<Server>,
+    balance: Balance,
+    /// Path of the health check, if the group has one.
+    check: Option<String>,
+    /// Whose turn it is.
+    turn: AtomicUsize,
+}
+
+/// Counts a request against its backend for as long as it lives.
+struct InFlight {
+    group: Arc<Group>,
+    index: usize,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.group.servers[self.index]
+            .active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Group {
+    fn new(
+        name: String,
+        servers: &[(String, u16)],
+        balance: Balance,
+        check: Option<String>,
+    ) -> Result<Self, String> {
+        let servers = servers
+            .iter()
+            .map(|(host, port)| {
+                let addr = (host.as_str(), *port)
+                    .to_socket_addrs()
+                    .map_err(|err| err.to_string())
+                    .and_then(|mut addrs| {
+                        addrs
+                            .find(SocketAddr::is_ipv4)
+                            .ok_or_else(|| "no IPv4 address".to_owned())
+                    })
+                    .map_err(|err| format!("cannot resolve {host}: {err}"))?;
+                Ok(Server {
+                    name: format!("{host}:{port}"),
+                    addr,
+                    active: AtomicUsize::new(0),
+                    health: Mutex::default(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Group {
+            name,
+            servers,
+            balance,
+            check,
+            turn: AtomicUsize::new(0),
+        })
+    }
+
+    fn health(&self, index: usize) -> MutexGuard<'_, Health> {
+        self.servers[index]
+            .health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Chooses the backend for a request, among those not in `tried`, and
+    /// counts the request against it.
+    fn pick(self: &Arc<Self>, tried: &[usize]) -> Option<InFlight> {
+        let count = self.servers.len();
+        let start = self.turn.fetch_add(1, Ordering::Relaxed) % count;
+        let now = Instant::now();
+        let untried = || {
+            (0..count)
+                .map(move |step| (start + step) % count)
+                .filter(|index| !tried.contains(index))
+        };
+        let mut usable = untried().filter(|&index| {
+            let health = self.health(index);
+            !health.failing && health.down_until.is_none_or(|until| now >= until)
+        });
+        let index = match self.balance {
+            Balance::RoundRobin => usable.next(),
+            // Of equals the first, which is the one whose turn it is
+            Balance::LeastConnections => {
+                usable.min_by_key(|&index| self.servers[index].active.load(Ordering::Relaxed))
+            }
+        }
+        // With every backend down, trying one is better than giving up
+        .or_else(|| untried().next())?;
+
+        // A backend that was down is tried by one request, not by all at once
+        if let Some(until) = &mut self.health(index).down_until {
+            *until = now + DOWN_TIME;
+        }
+        self.servers[index].active.fetch_add(1, Ordering::Relaxed);
+        Some(InFlight {
+            group: Arc::clone(self),
+            index,
+        })
+    }
+
+    /// The backend took a connection.
+    fn connected(&self, index: usize) {
+        let mut health = self.health(index);
+        if health.down_until.take().is_some() && !health.failing {
+            log_info!(
+                Category::Http,
+                "Proxy: backend {} of {} is back",
+                self.servers[index].name,
+                self.name
+            );
+        }
+    }
+
+    /// The backend did not take a connection.
+    fn refused(&self, index: usize, reason: &dyn fmt::Display) {
+        self.health(index).down_until = Some(Instant::now() + DOWN_TIME);
+        log_warn!(
+            Category::Http,
+            "Proxy: backend {} of {} does not connect: {reason}",
+            self.servers[index].name,
+            self.name
+        );
+    }
+
+    /// The result of a health check.
+    fn checked(&self, index: usize, healthy: bool) {
+        let mut health = self.health(index);
+        if health.failing == healthy {
+            let state = if healthy { "passes" } else { "fails" };
+            log_warn!(
+                Category::Http,
+                "Proxy: backend {} of {} {state} its health check",
+                self.servers[index].name,
+                self.name
+            );
+        }
+        health.failing = !healthy;
+        if healthy {
+            health.down_until = None;
+        }
+    }
+
+    /// Asks every backend for the check path, again and again.
+    async fn watch(self: Arc<Self>, path: String) {
+        let mut tick = tokio::time::interval(CHECK_INTERVAL);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let checks = self.servers.iter().map(|server| async {
+                timeout(CHECK_TIMEOUT, probe(server, &path))
+                    .await
+                    .unwrap_or(false)
+            });
+            for (index, healthy) in join_all(checks).await.into_iter().enumerate() {
+                self.checked(index, healthy);
+            }
+        }
+    }
+}
+
+/// One health check: whether the backend answers the path with 2xx or 3xx.
+async fn probe(server: &Server, path: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect(server.addr).await else {
+        return false;
+    };
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nUser-Agent: carbon-health-check\r\n\
+         Connection: close\r\n\r\n",
+        server.name
+    );
+    // "HTTP/1.1 200" is all that is read
+    let mut head = [0u8; 12];
+    if stream.write_all(request.as_bytes()).await.is_err()
+        || stream.read_exact(&mut head).await.is_err()
+    {
+        return false;
+    }
+    head.starts_with(b"HTTP/1.")
+        && head[8] == b' '
+        && matches!(head[9], b'2' | b'3')
+        && head[10].is_ascii_digit()
+        && head[11].is_ascii_digit()
+}
+
 struct Backend {
     route: ProxyRoute,
-    addr: SocketAddr,
+    group: Arc<Group>,
 }
 
 pub struct Proxy {
     backends: Vec<Backend>,
+    /// Every group once, for the health checks.
+    groups: Vec<Arc<Group>>,
     /// Longest wait for a backend: to connect, to take data, to send data.
     timeout: Duration,
     max_body: u64,
@@ -541,40 +766,80 @@ pub struct Proxy {
 impl Proxy {
     /// Resolves the backends of all routes. An error refuses the start.
     pub fn new(config: &Config) -> Result<Self, String> {
+        let mut upstreams: Vec<Option<Arc<Group>>> = vec![None; config.upstreams.len()];
+        let mut groups = Vec::new();
         let mut backends = Vec::with_capacity(config.proxy_routes.len());
         for route in &config.proxy_routes {
-            let addr = (route.host.as_str(), route.port)
-                .to_socket_addrs()
-                .map_err(|err| err.to_string())
-                .and_then(|mut addrs| {
-                    addrs
-                        .find(SocketAddr::is_ipv4)
-                        .ok_or_else(|| "no IPv4 address".to_owned())
-                })
-                .map_err(|err| {
-                    format!(
-                        "proxy_pass {}: cannot resolve {}: {err}",
-                        route.prefix, route.host
-                    )
-                })?;
-            log_info!(
-                Category::General,
-                "Proxying {} to http://{}:{}{}",
-                route.prefix,
-                route.host,
-                route.port,
-                route.path
-            );
+            let failed = |err: String| format!("proxy_pass {}: {err}", route.prefix);
+            let group = match route
+                .upstream
+                .and_then(|index| Some((index, config.upstreams.get(index)?)))
+            {
+                Some((index, upstream)) => {
+                    if upstreams[index].is_none() {
+                        let group = Group::new(
+                            format!("upstream '{}'", upstream.name),
+                            &upstream.servers,
+                            upstream.balance,
+                            upstream.check.clone(),
+                        )
+                        .map_err(failed)?;
+                        groups.push(Arc::new(group));
+                        upstreams[index] = groups.last().cloned();
+                    }
+                    let Some(group) = &upstreams[index] else {
+                        continue;
+                    };
+                    log_info!(
+                        Category::General,
+                        "Proxying {} to {} ({} backends, {}){}",
+                        route.prefix,
+                        group.name,
+                        group.servers.len(),
+                        match group.balance {
+                            Balance::RoundRobin => "round robin",
+                            Balance::LeastConnections => "least connections",
+                        },
+                        route.path
+                    );
+                    Arc::clone(group)
+                }
+                None => {
+                    let server = [(route.host.clone(), route.port)];
+                    let name = format!("{}:{}", route.host, route.port);
+                    let group =
+                        Group::new(name, &server, Balance::RoundRobin, None).map_err(failed)?;
+                    log_info!(
+                        Category::General,
+                        "Proxying {} to http://{}:{}{}",
+                        route.prefix,
+                        route.host,
+                        route.port,
+                        route.path
+                    );
+                    Arc::new(group)
+                }
+            };
             backends.push(Backend {
                 route: route.clone(),
-                addr,
+                group,
             });
         }
         Ok(Proxy {
             backends,
+            groups,
             timeout: Duration::from_secs(config.proxy_timeout),
             max_body: config.proxy_max_body,
         })
+    }
+
+    /// Starts the health checks of the groups that have one. Needs the runtime.
+    pub fn start(&self) {
+        for group in &self.groups {
+            if let Some(path) = &group.check {
+                tokio::spawn(Arc::clone(group).watch(path.clone()));
+            }
+        }
     }
 
     /// Forwards one request to the backend of `route` and returns its
@@ -624,15 +889,37 @@ impl Proxy {
             Err(status) => return refuse_unread(status, body),
         };
 
-        let stream = match timeout(self.timeout, TcpStream::connect(backend.addr)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                log_warn!(Category::Http, "Proxy: backend connection failed: {err}");
-                return refuse_unread(StatusCode::BAD_GATEWAY, body);
-            }
-            Err(_) => {
-                log_warn!(Category::Http, "Proxy: backend timed out for {}", parts.uri);
-                return refuse_unread(StatusCode::GATEWAY_TIMEOUT, body);
+        // Nothing of the request has been sent yet, so a backend that does
+        // not connect costs nothing: the next one of the group is tried
+        let group = &backend.group;
+        let deadline = Instant::now() + self.timeout;
+        let mut tried = Vec::new();
+        let mut failure = StatusCode::BAD_GATEWAY;
+        let (stream, flight) = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(flight) = group.pick(&tried).filter(|_| !left.is_zero()) else {
+                return refuse_unread(failure, body);
+            };
+            tried.push(flight.index);
+            let patience = if group.servers.len() > 1 {
+                left.min(CONNECT_TRY)
+            } else {
+                left
+            };
+            let server = &group.servers[flight.index];
+            match timeout(patience, TcpStream::connect(server.addr)).await {
+                Ok(Ok(stream)) => {
+                    group.connected(flight.index);
+                    break (stream, flight);
+                }
+                Ok(Err(err)) => {
+                    group.refused(flight.index, &err);
+                    failure = StatusCode::BAD_GATEWAY;
+                }
+                Err(_) => {
+                    group.refused(flight.index, &"timed out");
+                    failure = StatusCode::GATEWAY_TIMEOUT;
+                }
             }
         };
         let _ = stream.set_nodelay(true);
@@ -747,6 +1034,7 @@ impl Proxy {
                 stalled: Box::pin(tokio::time::sleep(self.timeout)),
                 waiting: false,
                 _upstream: upstream,
+                _flight: flight,
             }
             .boxed_unsync(),
         );
@@ -781,6 +1069,7 @@ mod tests {
             host: "backend".into(),
             port: 3000,
             path: path.into(),
+            upstream: None,
         }
     }
 
@@ -1244,6 +1533,125 @@ mod tests {
 
         config.proxy_routes[0].host = "127.0.0.1".into();
         let proxy = Proxy::new(&config).unwrap();
-        assert_eq!(proxy.backends[0].addr, "127.0.0.1:3000".parse().unwrap());
+        let group = &proxy.backends[0].group;
+        assert_eq!(group.servers.len(), 1);
+        assert_eq!(group.servers[0].addr, "127.0.0.1:3000".parse().unwrap());
+    }
+
+    fn group(servers: usize, balance: Balance) -> Arc<Group> {
+        let servers: Vec<_> = (0..servers)
+            .map(|index| ("127.0.0.1".to_owned(), 3000 + index as u16))
+            .collect();
+        Arc::new(Group::new("upstream 'test'".into(), &servers, balance, None).unwrap())
+    }
+
+    /// The backends of the next requests, each finished before the next.
+    fn picks(group: &Arc<Group>, count: usize) -> Vec<usize> {
+        (0..count).map(|_| group.pick(&[]).unwrap().index).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_go_round_the_group() {
+        let group = group(3, Balance::RoundRobin);
+        assert_eq!(picks(&group, 7), [0, 1, 2, 0, 1, 2, 0]);
+        // A request that failed on one backend goes to another
+        let first = group.pick(&[]).unwrap();
+        let second = group.pick(&[first.index]).unwrap();
+        assert_ne!(first.index, second.index);
+        let third = group.pick(&[first.index, second.index]).unwrap();
+        assert!(
+            group
+                .pick(&[first.index, second.index, third.index])
+                .is_none()
+        );
+        // Each counts for its backend until it ends
+        let active = |index: usize| group.servers[index].active.load(Ordering::Relaxed);
+        assert_eq!((active(0), active(1), active(2)), (1, 1, 1));
+        drop((first, second, third));
+        assert_eq!((active(0), active(1), active(2)), (0, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_backend_that_does_not_connect_is_left_out_for_a_while() {
+        let group = group(3, Balance::RoundRobin);
+        group.refused(1, &"refused");
+        assert!(!picks(&group, 9).contains(&1));
+
+        // Then one request tries it; the others keep away until it answers
+        tokio::time::sleep(DOWN_TIME).await;
+        let after = picks(&group, 9);
+        assert_eq!(after.iter().filter(|&&index| index == 1).count(), 1);
+        group.connected(1);
+        assert_eq!(picks(&group, 9).iter().filter(|&&i| i == 1).count(), 3);
+
+        // With every backend down a request still goes somewhere
+        for index in 0..3 {
+            group.refused(index, &"refused");
+        }
+        assert_eq!(picks(&group, 3).len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_health_check_takes_a_backend_out_until_it_passes() {
+        let group = group(2, Balance::RoundRobin);
+        group.checked(0, false);
+        tokio::time::sleep(DOWN_TIME * 3).await;
+        assert_eq!(picks(&group, 4), [1, 1, 1, 1]);
+        // Taking a connection is not passing the check
+        group.connected(0);
+        assert_eq!(picks(&group, 4), [1, 1, 1, 1]);
+        group.checked(0, true);
+        assert_eq!(picks(&group, 4).iter().filter(|&&i| i == 0).count(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn least_connections_prefers_the_idle_backend() {
+        let group = group(3, Balance::LeastConnections);
+        // Three long requests, one on each backend
+        let held: Vec<_> = (0..3).map(|_| group.pick(&[]).unwrap()).collect();
+        let mut indexes: Vec<_> = held.iter().map(|flight| flight.index).collect();
+        indexes.sort_unstable();
+        assert_eq!(indexes, [0, 1, 2]);
+        // The one that ends first gets the next requests
+        let free = held[1].index;
+        let mut held = held;
+        drop(held.remove(1));
+        assert_eq!(picks(&group, 4), [free; 4]);
+        // Equally busy backends take turns
+        drop(held);
+        let mut seen = picks(&group, 6);
+        seen.sort_unstable();
+        assert_eq!(seen, [0, 0, 1, 1, 2, 2]);
+    }
+
+    #[tokio::test]
+    async fn health_check_reads_the_status() {
+        async fn answers(status_line: &'static str) -> bool {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let served = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 256];
+                let read = stream.read(&mut request).await.unwrap();
+                stream.write_all(status_line.as_bytes()).await.unwrap();
+                String::from_utf8_lossy(&request[..read]).into_owned()
+            });
+            let servers = [("127.0.0.1".to_owned(), port)];
+            let group = Group::new("g".into(), &servers, Balance::RoundRobin, None).unwrap();
+            let healthy = probe(&group.servers[0], "/health?x=1").await;
+            let request = served.await.unwrap();
+            assert!(
+                request.starts_with(&format!(
+                    "GET /health?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                )),
+                "{request}"
+            );
+            healthy
+        }
+        assert!(answers("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await);
+        assert!(answers("HTTP/1.0 302 Found\r\n\r\n").await);
+        assert!(!answers("HTTP/1.1 500 Internal Server Error\r\n\r\n").await);
+        assert!(!answers("HTTP/1.1 404 Not Found\r\n\r\n").await);
+        assert!(!answers("garbage\r\n").await);
     }
 }

@@ -42,6 +42,8 @@ need, so it cannot execute programs. See [SECURITY.md](SECURITY.md).
   reach files outside the web root
 - Reverse proxy from path prefixes to plain-HTTP backends, with streamed bodies and strict request
   framing checks
+- Load balancing over groups of backends: round robin or least connections, failover and health
+  checks
 - WebSocket (RFC 6455) over `ws://` and `wss://`, with messages handled by a mod
 - Mods written in Rust or C, with memory, CPU, concurrency and body size limits, and a watcher
   that reports, and can replace, instances whose memory keeps growing
@@ -109,6 +111,16 @@ A reverse proxy route looks like this; `/api/users` reaches the backend as `/use
 ```conf
 proxy_pass = /api/ http://127.0.0.1:3000/
 ```
+
+To spread the requests over several backends, name a group and point the route at it:
+
+```conf
+upstream = app 10.0.0.11:3000 10.0.0.12:3000
+upstream_check = app /health
+proxy_pass = /api/ http://app/
+```
+
+A backend that does not connect or fails its health check is left out until it works again.
 
 ## Mods
 
@@ -236,8 +248,8 @@ other ports.
   WebSocket connection may run in different instances. Mods share no state with each other, and
   nothing is shared between machines.
 - Proxy backends must be plain HTTP over IPv4 and are resolved once at startup. Each request opens
-  a new backend connection, WebSocket upgrades are not forwarded, and there is no load balancing
-  or health checking.
+  a new backend connection, and WebSocket upgrades are not forwarded. A group of backends has no
+  weights and does not keep a client on one backend.
 - Certificates and configuration are read at startup; changes need a restart.
 - The full sandbox needs Linux 6.7 or newer.
 - The release binary is large for a static file server, about 15 MB, mostly because it contains a

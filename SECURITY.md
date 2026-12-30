@@ -64,7 +64,7 @@ certificates and compiling the mods, before it starts a thread, listens or runs 
 - **Files** (Landlock, Linux 5.13): reading below the web root and writing in the log directory.
   No program can be executed.
 - **Network** (Landlock, Linux 6.7): listening on the configured ports and connecting to the port
-  numbers of the `proxy_pass` backends.
+  numbers of the `proxy_pass` and `upstream` backends.
 - **System calls** (seccomp): an allowlist; others fail with `EPERM`. Only TCP sockets can be
   created, and no new executable memory can be mapped.
 
@@ -150,6 +150,11 @@ and client-sent `X-Forwarded-*`, `Forwarded` and `X-Real-IP` headers are replace
 own. Request bodies are limited by `proxy_max_body`, backend response headers to 16 KB, and a
 silent backend by `proxy_timeout`. The connection to the backend is plain HTTP, so keep backends
 on a loopback or otherwise trusted network.
+
+In a group of backends (`upstream`), a backend is left out only when it does not accept a
+connection or fails its health check. What a client sends, and how a backend answers a client's
+request, does not take a backend out. A request is passed to another backend only before any of
+it has been sent, so no request reaches two backends.
 
 ### Docker
 

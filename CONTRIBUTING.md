@@ -116,7 +116,7 @@ tests/rust_tests.sh stress     # the same, plus a 20 s load test with descriptor
 ```
 
 The black-box suites start a server in a temporary directory and test it over the network, on
-ports 18080, 18081 (a test backend; 18082 must be free too) and 18443. Set `CARBON_TEST_PORT`,
+ports 18080, 18081 to 18086 (test backends) and 18443. Set `CARBON_TEST_PORT`,
 `CARBON_TEST_BACKEND_PORT` and `CARBON_TEST_HTTPS_PORT` to use others. To run one suite against a
 binary you built: `CARBON_SERVER=$PWD/target/release/carbon tests/mod_test.sh`.
 

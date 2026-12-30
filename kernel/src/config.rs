@@ -21,9 +21,34 @@ pub struct ProxyRoute {
     pub port: u16,
     /// Replaces the prefix in the forwarded target; empty = forward unchanged.
     pub path: String,
+    /// Index into `Config::upstreams` when the host names a group of backends.
+    pub upstream: Option<usize>,
+}
+
+/// How a group of backends shares the requests (`upstream_policy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Balance {
+    /// Each backend in turn.
+    #[default]
+    RoundRobin,
+    /// The backend with the fewest requests in flight.
+    LeastConnections,
+}
+
+/// A named group of backends (`upstream`) that a `proxy_pass` can point at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upstream {
+    pub name: String,
+    /// Host and port of each backend.
+    pub servers: Vec<(String, u16)>,
+    pub balance: Balance,
+    /// Path of the periodic health check (`upstream_check`); none = no checks.
+    pub check: Option<String>,
 }
 
 pub const PROXY_MAX_ROUTES: usize = 16;
+pub const MAX_UPSTREAMS: usize = 16;
+pub const MAX_UPSTREAM_SERVERS: usize = 16;
 pub const MAX_MODS: usize = 32;
 pub const MAX_MOD_ROUTES: usize = 64;
 
@@ -124,6 +149,7 @@ pub struct Config {
     pub proxy_timeout: u64,
     /// Largest request body (bytes) forwarded to a backend.
     pub proxy_max_body: u64,
+    pub upstreams: Vec<Upstream>,
     pub mods: Vec<ModConfig>,
     pub mod_routes: Vec<ModRoute>,
     /// WebSocket connections under a prefix go to a mod (`ws_route`).
@@ -151,6 +177,7 @@ impl Default for Config {
             proxy_routes: Vec::new(),
             proxy_timeout: 60,
             proxy_max_body: 10 * 1024 * 1024,
+            upstreams: Vec::new(),
             mods: Vec::new(),
             mod_routes: Vec::new(),
             ws_routes: Vec::new(),
@@ -223,6 +250,9 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     let mut proxy_max_body = Number::new("proxy_max_body");
     // Lines about mods refer to each other by name and may come in any order,
     // so they are kept as written and put together after the loop.
+    // Whether each proxy_pass line gave a port
+    let mut proxy_ports: Vec<bool> = Vec::new();
+    let mut upstream_options: Vec<(String, String, usize)> = Vec::new();
     let mut mod_routes: Vec<(String, usize)> = Vec::new();
     let mut ws_routes: Vec<(String, usize)> = Vec::new();
     let mut mod_allows: Vec<(String, usize)> = Vec::new();
@@ -306,13 +336,18 @@ fn parse(content: &[u8]) -> Result<Config, String> {
                         "more than {PROXY_MAX_ROUTES} proxy_pass lines (line {number})"
                     ));
                 }
-                let route = parse_proxy_pass(value).ok_or_else(|| {
+                let (route, with_port) = parse_proxy_pass(value).ok_or_else(|| {
                     format!(
                         "invalid proxy_pass on line {number}: expected \
                          \"<prefix> http://host[:port][/path]\""
                     )
                 })?;
                 config.proxy_routes.push(route);
+                proxy_ports.push(with_port);
+            }
+            "upstream" => add_upstream(&mut config.upstreams, value, number)?,
+            "upstream_policy" | "upstream_check" => {
+                upstream_options.push((key.to_ascii_lowercase(), value.into(), number));
             }
             "proxy_timeout" => proxy_timeout.set(value, number),
             "proxy_max_body" => proxy_max_body.set(value, number),
@@ -359,6 +394,7 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     https_port.apply(&mut config.https_port, 1, 65535)?;
     max_threads.apply(&mut config.max_threads, 0, int_max)?;
     max_connections.apply(&mut config.max_connections, 0, int_max)?;
+    finish_upstreams(&mut config, &upstream_options, &proxy_ports)?;
     finish_mods(
         &mut config,
         &mod_routes,
@@ -367,6 +403,145 @@ fn parse(content: &[u8]) -> Result<Config, String> {
         &mod_limits,
     )?;
     Ok(config)
+}
+
+/// Reads `upstream = <name> <host[:port]> ...`. Lines with one name add up.
+fn add_upstream(upstreams: &mut Vec<Upstream>, value: &str, line: usize) -> Result<(), String> {
+    let mut words = value.split(is_space).filter(|word| !word.is_empty());
+    let name = words.next().unwrap_or_default();
+    if !valid_mod_name(name) {
+        return Err(format!(
+            "invalid upstream on line {line}: expected \"<name> <host[:port]> ...\", \
+             the name being 1 to 32 of a-z, 0-9, _ and -"
+        ));
+    }
+    let index = match upstreams.iter().position(|group| group.name == name) {
+        Some(index) => index,
+        None if upstreams.len() >= MAX_UPSTREAMS => {
+            return Err(format!("more than {MAX_UPSTREAMS} upstreams (line {line})"));
+        }
+        None => {
+            upstreams.push(Upstream {
+                name: name.into(),
+                servers: Vec::new(),
+                balance: Balance::default(),
+                check: None,
+            });
+            upstreams.len() - 1
+        }
+    };
+    let servers = &mut upstreams[index].servers;
+    let before = servers.len();
+    for word in words {
+        let (host, port) = match word.split_once(':') {
+            Some((host, port)) => (host, port.parse::<u16>().ok().filter(|&port| port != 0)),
+            None => (word, Some(80)),
+        };
+        let port = port.filter(|_| !host.is_empty() && host.len() <= 127 && !host.contains('/'));
+        let Some(port) = port else {
+            return Err(format!(
+                "invalid backend '{word}' in the upstream on line {line}: expected host[:port]"
+            ));
+        };
+        if servers.len() >= MAX_UPSTREAM_SERVERS {
+            return Err(format!(
+                "more than {MAX_UPSTREAM_SERVERS} backends in upstream '{name}' (line {line})"
+            ));
+        }
+        servers.push((host.into(), port));
+    }
+    if servers.len() == before {
+        return Err(format!("the upstream on line {line} names no backend"));
+    }
+    Ok(())
+}
+
+/// Applies the options of upstreams and connects the proxy routes to them,
+/// once every line has been read.
+fn finish_upstreams(
+    config: &mut Config,
+    options: &[(String, String, usize)],
+    proxy_ports: &[bool],
+) -> Result<(), String> {
+    fn set(group: &mut Upstream, key: &str, value: &str, line: usize) -> Result<(), String> {
+        if key == "upstream_policy" {
+            group.balance = match value {
+                "round_robin" => Balance::RoundRobin,
+                "least_connections" => Balance::LeastConnections,
+                _ => {
+                    return Err(format!(
+                        "invalid upstream_policy on line {line}: \
+                         use round_robin or least_connections"
+                    ));
+                }
+            };
+        } else if value == "off" {
+            group.check = None;
+        } else {
+            let usable = value.starts_with('/')
+                && value.len() <= 127
+                && value.bytes().all(|b| b.is_ascii_graphic());
+            if !usable {
+                return Err(format!(
+                    "invalid upstream_check on line {line}: use a path that starts with / or off"
+                ));
+            }
+            group.check = Some(value.into());
+        }
+        Ok(())
+    }
+
+    // An option without a name is for every upstream, one with a name for that one
+    for named in [false, true] {
+        for (key, value, line) in options {
+            match (two_words(value), named) {
+                (None, false) => {
+                    for group in &mut config.upstreams {
+                        set(group, key, value, *line)?;
+                    }
+                }
+                (Some((name, value)), true) => {
+                    let group = config
+                        .upstreams
+                        .iter_mut()
+                        .find(|group| group.name == name)
+                        .ok_or_else(|| {
+                            format!(
+                                "line {line} names the upstream '{name}', \
+                                 which no upstream line defines"
+                            )
+                        })?;
+                    set(group, key, value, *line)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut used = vec![false; config.upstreams.len()];
+    for (route, &with_port) in config.proxy_routes.iter_mut().zip(proxy_ports) {
+        let Some(index) = config
+            .upstreams
+            .iter()
+            .position(|group| group.name == route.host)
+        else {
+            continue;
+        };
+        if with_port {
+            return Err(format!(
+                "proxy_pass {}: '{}' is an upstream, which takes no port",
+                route.prefix, route.host
+            ));
+        }
+        route.upstream = Some(index);
+        used[index] = true;
+    }
+    for (group, used) in config.upstreams.iter().zip(used) {
+        if !used {
+            eprintln!("Warning: no proxy_pass uses the upstream '{}'", group.name);
+        }
+    }
+    Ok(())
 }
 
 /// Puts the lines about mods together once every line has been read.
@@ -634,7 +809,8 @@ fn parse_log_mode(value: &str) -> LogMode {
 }
 
 /// Parses `<prefix> http://host[:port][/path]`. The length limits are the C buffers.
-fn parse_proxy_pass(value: &str) -> Option<ProxyRoute> {
+/// Also says whether the URL gave a port.
+fn parse_proxy_pass(value: &str) -> Option<(ProxyRoute, bool)> {
     let mut words = value.split(is_space).filter(|word| !word.is_empty());
     let (prefix, url) = (words.next()?, words.next()?);
     if words.next().is_some() || prefix.len() > 127 || url.len() > 299 {
@@ -660,12 +836,14 @@ fn parse_proxy_pass(value: &str) -> Option<ProxyRoute> {
         return None;
     }
 
-    Some(ProxyRoute {
+    let route = ProxyRoute {
         prefix: prefix.into(),
         host: host.into(),
         port,
         path: path.into(),
-    })
+        upstream: None,
+    };
+    Some((route, authority.contains(':')))
 }
 
 #[cfg(test)]
@@ -722,14 +900,95 @@ mod tests {
                 host: "backend".into(),
                 port: 3000,
                 path: "/v1/".into(),
+                upstream: None,
             }],
             proxy_timeout: 5,
             proxy_max_body: 12,
+            upstreams: Vec::new(),
             mods: Vec::new(),
             mod_routes: Vec::new(),
             ws_routes: Vec::new(),
         };
         assert_eq!(config, expected);
+    }
+
+    #[test]
+    fn upstreams() {
+        let config = ok(
+            "proxy_pass = /api http://app/v1\nproxy_pass = /one http://other:81\n\
+             upstream_check = /health\nupstream_policy = web least_connections\n\
+             upstream = app 10.0.0.1:3000 10.0.0.2\nupstream = web w1 w2:8080\n\
+             upstream = app 10.0.0.3:3001\nupstream_check = web off\n\
+             proxy_pass = /web http://web\n",
+        );
+        let server = |host: &str, port| (host.to_owned(), port);
+        assert_eq!(
+            config.upstreams,
+            [
+                Upstream {
+                    name: "app".into(),
+                    servers: vec![
+                        server("10.0.0.1", 3000),
+                        server("10.0.0.2", 80),
+                        server("10.0.0.3", 3001)
+                    ],
+                    balance: Balance::RoundRobin,
+                    check: Some("/health".into()),
+                },
+                Upstream {
+                    name: "web".into(),
+                    servers: vec![server("w1", 80), server("w2", 8080)],
+                    balance: Balance::LeastConnections,
+                    check: None,
+                },
+            ]
+        );
+        let groups: Vec<_> = config.proxy_routes.iter().map(|r| r.upstream).collect();
+        assert_eq!(groups, [Some(0), None, Some(1)]);
+        assert_eq!(ok("upstream = app a\n").proxy_routes, []);
+
+        for (text, part) in [
+            ("upstream = app\n", "names no backend"),
+            (
+                "upstream = app a\nproxy_pass = / http://app:81\n",
+                "takes no port",
+            ),
+            ("upstream = App a\n", "invalid upstream"),
+            ("upstream = app a:0\n", "invalid backend"),
+            ("upstream = app a:b\n", "invalid backend"),
+            ("upstream = app http://a\n", "invalid backend"),
+            (
+                "upstream_policy = app random\nupstream = app a\n",
+                "upstream_policy",
+            ),
+            (
+                "upstream_policy = fastest\nupstream = app a\n",
+                "upstream_policy",
+            ),
+            (
+                "upstream_check = app health\nupstream = app a\n",
+                "upstream_check",
+            ),
+            (
+                "upstream_check = web /health\nupstream = app a\n",
+                "names the upstream 'web'",
+            ),
+        ] {
+            assert!(err(text).contains(part), "{text:?}: {}", err(text));
+        }
+        let many = |n: usize| {
+            let servers: Vec<String> = (0..n).map(|i| format!("h{i}")).collect();
+            format!("upstream = app {}\n", servers.join(" "))
+        };
+        assert_eq!(
+            ok(&many(MAX_UPSTREAM_SERVERS)).upstreams[0].servers.len(),
+            16
+        );
+        assert!(err(&many(MAX_UPSTREAM_SERVERS + 1)).contains("more than 16 backends"));
+        let groups: String = (0..=MAX_UPSTREAMS)
+            .map(|i| format!("upstream = g{i} a\n"))
+            .collect();
+        assert!(err(&groups).contains("more than 16 upstreams"));
     }
 
     #[test]
