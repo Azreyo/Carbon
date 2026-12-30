@@ -42,7 +42,7 @@ FROM alpine:3.24
 
 LABEL maintainer="Carbon Team" \
       version="3.0.0-dev" \
-      description="Carbon web server"
+      description="HTTP and HTTPS server made in Rust with high opportunity to mod it to your liking."
 
 RUN addgroup -g 1000 carbon && \
     adduser -D -u 1000 -G carbon -s /sbin/nologin carbon

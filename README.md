@@ -1,5 +1,7 @@
 # Carbon
 
+HTTP and HTTPS server made in Rust with high opportunity to mod it to your liking.
+
 Carbon is a web server for Linux that serves static files over HTTP/1.1, HTTPS, HTTP/2 and
 WebSocket and forwards requests to backends. It is written in Rust and can be extended with mods:
 WebAssembly programs that run inside the server under limits it sets.
