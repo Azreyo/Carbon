@@ -139,6 +139,15 @@ CONF
     echo "mod_buffer_limit = tight 100K"
     mod file t_file
     echo "mod_allow = file static"
+    # Key-value data: every mod has a store of its own, this one's is small
+    mod kv t_kv
+    echo "mod_allow = kv kv"
+    echo "mod_instances = kv 4"
+    mod kvsmall t_kv
+    echo "mod_allow = kvsmall kv"
+    echo "mod_kv_limit = kvsmall 64K"
+    mod counter counter /count
+    echo "mod_allow = counter kv"
 } > "$RUN_DIR/mods.conf"
 
 cd "$RUN_DIR" || exit 1
@@ -211,6 +220,7 @@ refused badimport "$WASM/t_badimport.wasm" "imports env::system"
 refused badabi "$WASM/t_badabi.wasm" "mod ABI version 2"
 refused noexport "$WASM/t_noexport.wasm" "does not export the function carbon_on_request"
 refused notwasm "$RUN_DIR/notwasm.wasm" "not a WebAssembly binary"
+refused kvnogrant "$WASM/t_kv.wasm" "without permission; grant it with \"mod_allow = kvnogrant kv\""
 refused wsnogrant "$WASM/t_ws.wasm" "imports carbon_v1::ws_send without permission" \
     "mod_allow = wsnogrant log\n"
 refused wsnohandler "$WASM/t_echo.wasm" "is on a ws_route but does not export carbon_on_ws_message" \

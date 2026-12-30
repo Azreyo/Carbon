@@ -7,6 +7,13 @@ name = "carbon-mod"
 version = "0.1.0"
 
 [[package]]
+name = "counter"
+version = "0.1.0"
+dependencies = [
+ "carbon-mod",
+]
+
+[[package]]
 name = "headers"
 version = "0.1.0"
 dependencies = [
@@ -71,6 +78,13 @@ dependencies = [
 
 [[package]]
 name = "t_inject"
+version = "0.1.0"
+dependencies = [
+ "carbon-mod",
+]
+
+[[package]]
+name = "t_kv"
 version = "0.1.0"
 dependencies = [
  "carbon-mod",

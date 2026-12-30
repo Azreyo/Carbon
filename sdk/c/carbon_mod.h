@@ -101,6 +101,25 @@ CARBON_IMPORT("ws_close") int32_t carbon_ws_close(int32_t code, const char *reas
 /* A number for the connection, the same in all its events. */
 CARBON_IMPORT("ws_conn_id") int64_t carbon_ws_conn_id(void);
 
+/* Key-value data that every instance of the mod sees (needs "mod_allow = <name> kv").
+ * An instance is replaced without notice and a request goes to whichever is
+ * free, so a static variable is neither shared nor kept. A key is 1 to 256
+ * bytes, a value up to 64 KiB, all of a mod's data up to mod_kv_limit; a full
+ * store returns CARBON_E_LIMIT and drops nothing. The data is gone when the
+ * server stops. */
+/* Copies out the value of a key and returns its full length, or CARBON_E_NOT_FOUND. */
+CARBON_IMPORT("kv_get") int32_t carbon_kv_get(const void *key, size_t key_len, void *buf, size_t cap);
+/* Stores a value. ttl_ms > 0: gone after that many milliseconds; 0: kept. */
+CARBON_IMPORT("kv_set")
+int32_t carbon_kv_set(const void *key, size_t key_len, const void *value, size_t value_len, int64_t ttl_ms);
+/* Removes a key. Returns 0, or CARBON_E_NOT_FOUND. */
+CARBON_IMPORT("kv_delete") int32_t carbon_kv_delete(const void *key, size_t key_len);
+/* Adds delta to the number a key holds (decimal text; no key counts as 0) and
+ * writes the sum to *sum. One step for all instances. ttl_ms applies when the
+ * key is created. CARBON_E_INVALID if the value is not a number. */
+CARBON_IMPORT("kv_add")
+int32_t carbon_kv_add(const void *key, size_t key_len, int64_t delta, int64_t ttl_ms, int64_t *sum);
+
 /* Returns a block aligned to at least 16 bytes, or NULL when out of memory. */
 CARBON_IMPORT("mem_alloc") void *carbon_mem_alloc(size_t size, int32_t scope);
 /* Frees a block (NULL is allowed). Returns 0, or CARBON_E_INVALID for an unknown pointer. */

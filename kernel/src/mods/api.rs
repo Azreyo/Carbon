@@ -46,6 +46,19 @@
 //!                                   reason of at most 123 bytes
 //!   ws_conn_id() -> i64             [ws]     a number for the connection, the same in all its
 //!                                   events; 0 outside a WebSocket event
+//!   kv_get(key, klen, buf, cap)     [kv]     copies out the value of a key, E_NOT_FOUND if absent
+//!   kv_set(key, klen, val, vlen, ttl_ms: i64)
+//!                                   [kv]     stores a value that every instance of the mod sees;
+//!                                   ttl_ms > 0: gone after that time, 0: kept. Key 1..=256
+//!                                   bytes, value up to 64 KiB, the store up to mod_kv_limit:
+//!                                   E_LIMIT beyond, and nothing is dropped to make room
+//!   kv_delete(key, klen)            [kv]     E_NOT_FOUND if absent
+//!   kv_add(key, klen, delta: i64, ttl_ms: i64, out)
+//!                                   [kv]     adds to the number a key holds (decimal text; an
+//!                                   absent key counts as 0) and writes the sum to the 8 bytes at
+//!                                   `out`, little-endian. One step for all instances. ttl_ms
+//!                                   applies when the key is created. E_INVALID if the value is
+//!                                   not a number or the sum does not fit
 //!
 //! WebSocket connections on a `ws_route` reach the mod as events. Any free
 //! instance takes an event, so what an instance remembers is not tied to a
@@ -70,6 +83,7 @@ use http::header::{HeaderMap, HeaderName, HeaderValue};
 use wasmtime::{Caller, Linker, Memory, ResourceLimiter};
 
 use super::buffers::Held;
+use super::kv::{self, Kv, KvError};
 use super::mem::{Heap, Realloc, Scope};
 use crate::logging::{self, Category, Level};
 
@@ -112,6 +126,7 @@ pub struct Caps {
     pub log: bool,
     pub static_files: bool,
     pub ws: bool,
+    pub kv: bool,
 }
 
 impl Caps {
@@ -123,6 +138,7 @@ impl Caps {
                 "log" => caps.log = true,
                 "static" => caps.static_files = true,
                 "ws" => caps.ws = true,
+                "kv" => caps.kv = true,
                 other => return Err(format!("unknown capability '{other}'")),
             }
         }
@@ -296,6 +312,8 @@ pub struct ModState {
     /// Largest response body the mod may build.
     max_response: usize,
     log_lines: u32,
+    /// The mod's key-value data, shared by its instances (`kv` capability).
+    pub kv: Option<Arc<Kv>>,
 }
 
 impl ModState {
@@ -316,6 +334,7 @@ impl ModState {
             cpu: Cpu::new(),
             max_response,
             log_lines: 0,
+            kv: None,
         }
     }
 
@@ -337,6 +356,22 @@ impl ModState {
 }
 
 type Call<'a> = Caller<'a, ModState>;
+
+/// The lifetime a mod asks for: none for 0, nothing below.
+fn lifetime(ttl_ms: i64) -> Option<Option<Duration>> {
+    match u64::try_from(ttl_ms) {
+        Ok(0) => Some(None),
+        Ok(ms) => Some(Some(Duration::from_millis(ms))),
+        Err(_) => None,
+    }
+}
+
+fn kv_code(error: KvError) -> i32 {
+    match error {
+        KvError::Limit => E_LIMIT,
+        KvError::Invalid | KvError::NotANumber => E_INVALID,
+    }
+}
 
 /// The mod's memory and the kernel's state for it, side by side.
 fn parts<'a>(caller: &'a mut Call<'_>) -> Option<(&'a mut [u8], &'a mut ModState)> {
@@ -719,6 +754,87 @@ pub fn link(linker: &mut Linker<ModState>, caps: Caps) -> wasmtime::Result<()> {
             let request = caller.data().request.as_ref();
             request.and_then(|request| request.ws).unwrap_or(0)
         })?;
+    }
+    if caps.kv {
+        linker.func_wrap(
+            m,
+            "kv_get",
+            |mut caller: Call<'_>, key: i32, key_len: i32, buf: i32, cap: i32| {
+                let Some((data, state)) = parts(&mut caller) else {
+                    return E_FAULT;
+                };
+                let (Some(kv), Some(key)) = (&state.kv, range(data.len(), key, key_len)) else {
+                    return E_FAULT;
+                };
+                if key.len() > kv::MAX_KEY {
+                    return E_LIMIT;
+                }
+                // The key is copied: the value is written into the same memory
+                let key = data[key].to_vec();
+                kv.get(&key, |value| copy_out(data, buf, cap, value))
+                    .unwrap_or(E_NOT_FOUND)
+            },
+        )?;
+        linker.func_wrap(
+            m,
+            "kv_set",
+            |mut caller: Call<'_>, key: i32, key_len: i32, value: i32, value_len: i32, ttl: i64| {
+                let Some((data, state)) = parts(&mut caller) else {
+                    return E_FAULT;
+                };
+                let (Some(kv), Some(key), Some(value)) = (
+                    &state.kv,
+                    read(data, key, key_len),
+                    read(data, value, value_len),
+                ) else {
+                    return E_FAULT;
+                };
+                let Some(ttl) = lifetime(ttl) else {
+                    return E_INVALID;
+                };
+                kv.set(key, value, ttl).map_or_else(kv_code, |()| 0)
+            },
+        )?;
+        linker.func_wrap(
+            m,
+            "kv_delete",
+            |mut caller: Call<'_>, key: i32, key_len: i32| {
+                let Some((data, state)) = parts(&mut caller) else {
+                    return E_FAULT;
+                };
+                let (Some(kv), Some(key)) = (&state.kv, read(data, key, key_len)) else {
+                    return E_FAULT;
+                };
+                if kv.delete(key) { 0 } else { E_NOT_FOUND }
+            },
+        )?;
+        linker.func_wrap(
+            m,
+            "kv_add",
+            |mut caller: Call<'_>, key: i32, key_len: i32, delta: i64, ttl: i64, out: i32| {
+                let Some((data, state)) = parts(&mut caller) else {
+                    return E_FAULT;
+                };
+                // Checked before anything is counted
+                let (Some(kv), Some(key), Some(out)) = (
+                    &state.kv,
+                    range(data.len(), key, key_len),
+                    range(data.len(), out, 8),
+                ) else {
+                    return E_FAULT;
+                };
+                let Some(ttl) = lifetime(ttl) else {
+                    return E_INVALID;
+                };
+                match kv.add(&data[key], delta, ttl) {
+                    Ok(sum) => {
+                        data[out].copy_from_slice(&sum.to_le_bytes());
+                        0
+                    }
+                    Err(error) => kv_code(error),
+                }
+            },
+        )?;
     }
     if caps.static_files {
         linker.func_wrap(

@@ -91,6 +91,8 @@ pub struct ModLimits {
     /// Most kernel memory holding the mod's request and response bodies at
     /// one time, in bytes. Requests over it get a 503.
     pub buffer_limit: u64,
+    /// Most kernel memory holding the mod's key-value data, in bytes.
+    pub kv_limit: u64,
 }
 
 impl Default for ModLimits {
@@ -104,6 +106,7 @@ impl Default for ModLimits {
             max_body: 1 << 20,
             max_response: 1 << 20,
             buffer_limit: 32 << 20,
+            kv_limit: 1 << 20,
         }
     }
 }
@@ -377,7 +380,8 @@ fn parse(content: &[u8]) -> Result<Config, String> {
             "ws_route" => ws_routes.push((value.into(), number)),
             "mod_allow" => mod_allows.push((value.into(), number)),
             "mod_memory_limit" | "mod_cpu_ms" | "mod_instances" | "mod_max_requests"
-            | "mod_leak_action" | "mod_max_body" | "mod_max_response" | "mod_buffer_limit" => {
+            | "mod_leak_action" | "mod_max_body" | "mod_max_response" | "mod_buffer_limit"
+            | "mod_kv_limit" => {
                 mod_limits.push((key.to_ascii_lowercase(), value.into(), number));
             }
             _ => eprintln!("Warning: Unknown config option '{key}' on line {number}"),
@@ -592,6 +596,7 @@ fn finish_mods(
         granted.log |= caps.log;
         granted.static_files |= caps.static_files;
         granted.ws |= caps.ws;
+        granted.kv |= caps.kv;
     }
 
     for (value, line) in routes {
@@ -699,6 +704,10 @@ fn set_mod_limit(
         "mod_buffer_limit" => match parse_size(value).filter(|n| (65536..=64 << 30).contains(n)) {
             Some(bytes) => limits.buffer_limit = bytes,
             None => return fail("a size between 64K and 64G, such as 32M"),
+        },
+        "mod_kv_limit" => match parse_size(value).filter(|n| (4096..=1 << 30).contains(n)) {
+            Some(bytes) => limits.kv_limit = bytes,
+            None => return fail("a size between 4K and 1G, such as 1M"),
         },
         "mod_cpu_ms" => match number(1, 60_000) {
             Some(ms) => limits.cpu_ms = ms as u32,
@@ -1274,6 +1283,15 @@ mod tests {
         assert_eq!(both.ws_routes, both.mod_routes);
         assert!(both.mods[0].caps.ws);
         assert!(err("mod_buffer_limit = 1K\n").contains("between 64K and 64G"));
+        assert!(err("mod_kv_limit = 1K\n").contains("between 4K and 1G"));
+        assert!(err("mod_kv_limit = 2G\n").contains("between 4K and 1G"));
+        let kv = ok(
+            "mod = a a.wasm\nmod = b b.wasm\nmod_route = /a a\nmod_route = /b b\n\
+                     mod_allow = a kv,log\nmod_kv_limit = a 8M\n",
+        );
+        assert!(kv.mods[0].caps.kv && kv.mods[0].caps.log && !kv.mods[1].caps.kv);
+        assert_eq!(kv.mods[0].limits.kv_limit, 8 << 20);
+        assert_eq!(kv.mods[1].limits.kv_limit, 1 << 20);
         assert!(
             err("mod = a a.wasm\nmod_route = /a a\nmod_max_body = 64M\n")
                 .contains("mod_buffer_limit of mod 'a' is smaller")

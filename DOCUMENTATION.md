@@ -196,7 +196,7 @@ host, without a port, sends its requests to the group: `proxy_pass = /api/ http:
 |---|---|---|---|
 | `mod` | `<name> <file.wasm>` | none | Load a mod. The name is 1 to 32 of `a-z`, `0-9`, `_` and `-`. At most 32 mods. |
 | `mod_route` | `<prefix> <name>` | none | Requests under the prefix go to the mod. At most 64 lines. |
-| `mod_allow` | `<name> <capability>[,<capability>]` | none | Grant `log`, `static` or `ws`. |
+| `mod_allow` | `<name> <capability>[,<capability>]` | none | Grant `log`, `static`, `ws` or `kv`. |
 
 The following limit keys apply to every mod. If the value starts with a mod name, the line applies
 to that mod only, for example `mod_memory_limit = hello 32M`. Sizes accept the suffixes `K`, `M`
@@ -212,6 +212,7 @@ and `G` (powers of 1024).
 | `mod_max_body` | up to 1G | `1M` | Largest request body handed to a mod. |
 | `mod_max_response` | up to 1G | `1M` | Largest response body a mod may build. |
 | `mod_buffer_limit` | 64K to 64G | `32M` | Kernel memory that may hold the bodies of one mod at a time. |
+| `mod_kv_limit` | 4K to 1G | `1M` | Kernel memory that may hold the key-value data of one mod. |
 
 ### Validation
 
@@ -611,10 +612,16 @@ mod_route = /site headers
 
 A mod can read the request, build a response, or decline so that the kernel serves the path as a
 static file. With a capability granted by `mod_allow`, it can also write to the log (`log`),
-answer with a file below the web root (`static`) or use WebSocket (`ws`).
+answer with a file below the web root (`static`), use WebSocket (`ws`) or keep key-value data
+(`kv`).
 
 Each mod has a pool of instances. An instance serves one request at a time and keeps no state that
-other instances can see. The kernel:
+other instances can see. Data that all instances of a mod should see goes into its key-value
+store: keys of up to 256 bytes with values of up to 64 KiB, with an optional lifetime and a
+counter operation that is one step for all instances. Each mod has its own store. It is held in
+memory, bounded by `mod_kv_limit`, refuses writes when full, and is empty after a restart.
+
+The kernel:
 
 | Guard | Behaviour |
 |---|---|
@@ -626,7 +633,8 @@ other instances can see. The kernel:
 | Concurrency | If all instances stay busy for 500 ms, the request gets 503. |
 | Buffers | Bodies held for a mod are bounded by `mod_buffer_limit`, and one client address may use at most a quarter of it (but always one body of the largest size). |
 
-The example mods are in `mods/`: `hello`, `headers`, `ws_echo` and the C example in `mods/c/`.
+The example mods are in `mods/`: `hello`, `headers`, `ws_echo`, `counter` and the C example in
+`mods/c/`.
 
 ---
 
@@ -879,6 +887,7 @@ same configuration keys, plus `sandbox` and the mod keys. Behaviour differs as f
 | `kernel/src/mods/watch.rs` | Leak watcher |
 | `kernel/src/mods/supervisor.rs` | Breaker for failing mods |
 | `kernel/src/mods/buffers.rs` | Buffer budget |
+| `kernel/src/mods/kv.rs` | Key-value data of mods |
 | `kernel/tests/` | Allocator fuzz test and sandbox test |
 | `sdk/carbon-mod/` | Rust SDK for mods |
 | `sdk/c/carbon_mod.h` | C header for mods |

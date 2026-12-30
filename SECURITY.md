@@ -176,6 +176,9 @@ A mod **can**, for the requests routed to it:
 - keep data in its instance memory and use it in a later request, possibly from another client
 - with `static`, answer with any file below the web root
 - with `log`, write to the server log; with `ws`, send and close WebSocket messages and connections
+- with `kv`, keep data in the kernel's memory that all its instances see: at most `mod_kv_limit`
+  bytes (1 MiB by default), in keys of up to 256 bytes and values of up to 64 KiB. A full store
+  refuses writes. Each mod has its own store and cannot read or change another's
 
 ## Deployment notes
 

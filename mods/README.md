@@ -159,7 +159,9 @@ it. It disappears when the instance is replaced. An instance is replaced:
 - after a leak report, if `mod_leak_action = recycle`;
 - after `mod_max_requests` requests.
 
-Do not keep anything in an instance that you cannot rebuild.
+Do not keep anything in an instance that you cannot rebuild. What all
+instances should see, and what should outlive an instance, goes into the
+mod's [key-value data](#key-value-data).
 
 ### The response
 
@@ -362,6 +364,48 @@ again. If one fails, the mod is off again at once, for twice as long, up to
 300 s. Once the mod has answered requests for 60 s without a failure, the pause
 is back at 5 s.
 
+## Key-value data
+
+With the `kv` capability a mod has a store of keys and values that all its
+instances read and write. It is the place for counters, sessions, caches and
+anything else a mod wants to remember between requests.
+
+```
+mod = counter mods/target/wasm32-unknown-unknown/release/counter.wasm
+mod_route = /count counter
+mod_allow = counter kv
+```
+
+```rust
+use carbon_mod::kv;
+
+kv::set("motd", "hello")?;                  // stays until deleted or replaced
+kv::set_for("session:42", data, 3_600_000)?; // gone after an hour
+let motd = kv::get("motd");                 // Option<Vec<u8>>
+kv::delete("motd");                         // true if it was there
+let visits = kv::add("visits", 1)?;         // counts in one step, returns the sum
+let recent = kv::add_for("hits:1.2.3.4", 1, 60_000)?; // a count per minute
+```
+
+In C the functions are `carbon_kv_get`, `carbon_kv_set`, `carbon_kv_delete`
+and `carbon_kv_add`. `mods/counter` is a complete example.
+
+- A key is 1 to 256 bytes, a value up to 64 KiB. Both are plain bytes.
+- **Each mod has its own store.** No mod can read or change another's.
+- `kv_add` changes a number in one step for all instances. Two requests that
+  add at the same moment both count. `kv_get` followed by `kv_set` does not
+  promise that: another instance may write in between. The number is stored as
+  decimal text, so `kv_get` returns `"42"`. A key that is not there counts as 0.
+- A lifetime is given in milliseconds; 0 means none. `kv_set` replaces the
+  lifetime together with the value. In `kv_add` the lifetime applies only when
+  the call creates the key, so a counter ends a fixed time after its first
+  count: that is a count per window of time.
+- A mod's data may take `mod_kv_limit` bytes, counting keys, values and 96
+  bytes for each entry. **A full store refuses the write (-3) and drops
+  nothing.** The mod makes room by deleting or by giving values a lifetime.
+- The data is in the server's memory. It is gone when the server stops, and
+  it is not shared with other machines.
+
 ## Capabilities
 
 Some functions must be granted with `mod_allow`:
@@ -371,6 +415,7 @@ Some functions must be granted with `mod_allow`:
 | `log` | `log` |
 | `static` | `resp_file` |
 | `ws` | `ws_send`, `ws_close`, `ws_conn_id`; needed for a `ws_route` |
+| `kv` | `kv_get`, `kv_set`, `kv_delete`, `kv_add` |
 
 ```
 mod_allow = hello log,static
@@ -417,6 +462,10 @@ C names have the prefix `carbon_`.
 | `ws_send(kind, ptr, len)` | 0; kind 1 text, 2 binary; -3 too many or too much; -4 outside a WebSocket event, unknown kind, or text that is not UTF-8 | `ws` |
 | `ws_close(code, ptr, len)` | 0; -3 reason over 123 bytes; -4 outside a WebSocket event, a code other than 1000 to 1003, 1007 to 1011 or 3000 to 4999, or a reason that is not UTF-8 | `ws` |
 | `ws_conn_id()` | number of the connection (`i64`); 0 outside a WebSocket event | `ws` |
+| `kv_get(key, key_len, buf, cap)` | copies out the value, returns its full length; -2 no such key; -3 key over 256 bytes | `kv` |
+| `kv_set(key, key_len, value, value_len, ttl_ms)` | 0; `ttl_ms` is an `i64`, 0 for no lifetime; -3 key over 256 bytes, value over 64 KiB or store full; -4 empty key or negative lifetime | `kv` |
+| `kv_delete(key, key_len)` | 0; -2 no such key | `kv` |
+| `kv_add(key, key_len, delta, ttl_ms, out)` | 0, and the sum as 8 bytes (`i64`, little-endian) at `out`; `delta` and `ttl_ms` are `i64`; -3 key over 256 bytes or store full; -4 empty key, negative lifetime, a value that is not a number, or a sum that does not fit | `kv` |
 
 All copy and write functions return -1 for a buffer outside the memory.
 
@@ -448,6 +497,7 @@ refused at startup.
 | Log lines per request | 32 |
 | Log line | 1024 bytes, the rest is cut |
 | `random` per call | 4096 bytes |
+| Key, value in the key-value data | 256 bytes, 64 KiB |
 | One allocation | 1 GiB |
 | Table elements | 20 000 |
 | Tables, memories | 4, 1 (no 64-bit memory) |
@@ -474,10 +524,11 @@ refused at startup.
 | `mod_max_body` | size up to 1G | 1M |
 | `mod_max_response` | size up to 1G | 1M |
 | `mod_buffer_limit` | size, 64K to 64G; not below `mod_max_body` or `mod_max_response` | 32M |
+| `mod_kv_limit` | size, 4K to 1G: the mod's key-value data | 1M |
 
 Sizes accept the suffixes `K`, `M` and `G` (powers of 1024).
 
-The eight limit keys apply to all mods. With a mod name first, a key applies to
+The nine limit keys apply to all mods. With a mod name first, a key applies to
 that mod only:
 
 ```

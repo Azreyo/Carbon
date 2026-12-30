@@ -794,6 +794,83 @@ def finish_slow_message():
     a.close()
 
 
+def test_kv():
+    """Data that all instances of a mod share, and what a mod cannot do with it."""
+    kv = lambda query, body=None: request("POST" if body else "GET", f"/kv?{query}", body=body)
+    text = lambda answer: answer.body.decode(errors="replace")
+
+    a = [kv("op=get&k=greeting"), kv("op=set&k=greeting&v=hello"), kv("op=get&k=greeting"),
+         kv("op=set&k=greeting&v=bye"), kv("op=get&k=greeting"),
+         kv("op=del&k=greeting"), kv("op=del&k=greeting"), kv("op=get&k=greeting")]
+    check("kv: a value is stored, replaced and deleted",
+          [(x.status, text(x)) for x in a] ==
+          [(404, ""), (200, "ok"), (200, "hello"), (200, "ok"), (200, "bye"),
+           (200, "true"), (200, "false"), (404, "")], [(x.status, text(x)) for x in a])
+    blob = bytes(range(256)) * 16
+    a = kv("op=set&k=blob", blob)
+    check("kv: a value is any bytes", text(a) == "ok" and kv("op=get&k=blob").body == blob, a)
+
+    # Many requests at once: several instances answer, and they count together
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.extend(kv("op=add&k=hits") for _ in range(25)))
+               for _ in range(16)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    instances = {x.get("x-instance") for x in answers}
+    sums = sorted(int(text(x)) for x in answers if x.status == 200 and text(x).isdigit())
+    check("kv: 400 additions from several instances at once all count",
+          len(instances) >= 2 and sums == list(range(1, 401)) and text(kv("op=get&k=hits")) == "400",
+          f"{len(instances)} instances, {len(sums)} sums, value {text(kv('op=get&k=hits'))}")
+    a = [text(kv("op=add&k=hits&d=-500")), text(kv("op=add&k=blob")),
+         text(kv("op=set&k=text&v=12")), text(kv("op=add&k=text&d=30"))]
+    check("kv: a number goes below zero; what is no number is not added to; a set number is",
+          a == ["-100", "Invalid", "ok", "42"], a)
+
+    # Lifetimes
+    kv("op=set&k=brief&v=x&ttl=400")
+    first = [text(kv("op=add&k=window&ttl=400")), text(kv("op=add&k=window&ttl=400"))]
+    there = kv("op=get&k=brief").status
+    time.sleep(0.6)
+    check("kv: a value with a lifetime is gone after it",
+          there == 200 and kv("op=get&k=brief").status == 404, there)
+    check("kv: a counter with a lifetime starts again after it",
+          first == ["1", "2"] and text(kv("op=add&k=window&ttl=400")) == "1", first)
+
+    # Limits
+    a = text(kv("op=sizes")).split()
+    check("kv: keys up to 256 bytes and values up to 64 KiB, an empty key is refused",
+          a == ["key256=ok", "key257=Limit", "key0=Invalid", "value64k=ok", "value64k1=Limit",
+                "get257=false", "add257=Some(Limit)"], a)
+    a = text(kv("op=badptr"))
+    check("kv: pointers outside the mod's memory are refused by every call",
+          a == "[-1, -1, -1, -1, -1, -1, -1, -1] -1 [-4, -4] true true", a)
+
+    # Every mod has its own store, with its own limit
+    small = lambda query: text(request("GET", f"/kvsmall?{query}"))
+    kv("op=set&k=mine&v=1")
+    check("kv: a mod does not see the data of another",
+          request("GET", "/kvsmall?op=get&k=mine").status == 404)
+    small("op=set&k=first&v=kept")
+    a = small("op=fill&k=f")
+    count = int(a.split()[0]) if a.split() and a.split()[0].isdigit() else -1
+    check("kv: a full store (mod_kv_limit = 64K) refuses more",
+          55 <= count <= 60 and a.endswith("Limit"), a)
+    check("kv: ... and drops nothing to make room",
+          small("op=get&k=first") == "kept" and small("op=get&k=f000000") == "x" * 1000
+          and small(f"op=get&k=f{count - 1:06}") == "x" * 1000)
+    check("kv: ... the mod can make room itself",
+          small("op=set&k=more&v=" + "y" * 500) == "Limit" and small("op=del&k=f000000") == "true"
+          and small("op=set&k=more&v=" + "y" * 500) == "ok")
+    check("kv: ... and other mods are not affected", text(kv("op=set&k=mine&v=2")) == "ok")
+
+    a = [text(get("/count/a")), text(get("/count/a")), text(get("/count/b"))]
+    check("counter: the example mod counts visits per path",
+          a == ["/count/a has been visited 1 times.\n", "/count/a has been visited 2 times.\n",
+                "/count/b has been visited 1 times.\n"], a)
+
+
 def test_ws_limits():
     """What a client cannot do to a mod through its WebSocket connections."""
     # A message that is still arriving is kernel memory, paid from the mod's
@@ -1031,7 +1108,7 @@ def main():
         start_slow_message()
     except Exception as error:
         check("start_slow_message ran to the end", False, repr(error))
-    for test in (test_sandbox, test_headers, test_echo, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
+    for test in (test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
         try:

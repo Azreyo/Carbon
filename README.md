@@ -163,7 +163,7 @@ added. Mods are loaded at startup; a changed mod needs a restart.
 
 [mods/README.md](mods/README.md) is the guide: the Rust SDK (`sdk/carbon-mod`), the C header
 (`sdk/c/carbon_mod.h`), the capabilities (`log`, `static`, `ws`), the limits and the interface.
-Examples are in `mods/hello`, `mods/headers`, `mods/ws_echo` and `mods/c/`.
+Examples are in `mods/hello`, `mods/headers`, `mods/ws_echo`, `mods/counter` and `mods/c/`.
 
 ## WebSocket
 
@@ -244,9 +244,10 @@ other ports.
   no redirect from `/docs` to `/docs/`.
 - A mod's request and response bodies are buffered whole, not streamed, within `mod_max_body` and
   `mod_max_response`.
-- A mod keeps no dependable state: instances are replaced from time to time, and two events of one
-  WebSocket connection may run in different instances. Mods share no state with each other, and
-  nothing is shared between machines.
+- An instance of a mod keeps no dependable state: instances are replaced from time to time, and
+  two events of one WebSocket connection may run in different instances. What a mod wants to keep
+  goes into its key-value data, which all its instances share. That data is held in memory: it is
+  lost on a restart and is not shared between machines or between mods.
 - Proxy backends must be plain HTTP over IPv4 and are resolved once at startup. Each request opens
   a new backend connection, and WebSocket upgrades are not forwarded. A group of backends has no
   weights and does not keep a client on one backend.

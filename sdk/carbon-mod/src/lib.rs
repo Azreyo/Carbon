@@ -58,6 +58,10 @@ pub mod sys {
         pub fn ws_close(code: i32, ptr: *const u8, len: usize) -> i32;
         pub fn ws_conn_id() -> i64;
         pub fn log(level: i32, ptr: *const u8, len: usize) -> i32;
+        pub fn kv_get(key: *const u8, key_len: usize, buf: *mut u8, cap: usize) -> i32;
+        pub fn kv_set(key: *const u8, key_len: usize, value: *const u8, value_len: usize, ttl_ms: i64) -> i32;
+        pub fn kv_delete(key: *const u8, key_len: usize) -> i32;
+        pub fn kv_add(key: *const u8, key_len: usize, delta: i64, ttl_ms: i64, out: *mut i64) -> i32;
     }
 
     /// `mem_alloc` scope: freed by the kernel when the request ends.
@@ -261,6 +265,69 @@ pub fn random(buffer: &mut [u8]) -> Result<(), Error> {
         check(unsafe { sys::random(chunk.as_mut_ptr(), chunk.len()) })?;
     }
     Ok(())
+}
+
+/// Data that every instance of the mod sees (needs `mod_allow = <name> kv`).
+///
+/// The kernel runs several instances of a mod, hands a request to whichever
+/// is free and replaces them now and then, so a `static` is neither shared
+/// nor kept. What a mod wants to remember goes here. A key is 1 to 256
+/// bytes, a value up to 64 KiB, and all of a mod's data together up to
+/// `mod_kv_limit`; a full store answers [`Error::Limit`] and drops nothing.
+/// The data lives in the server's memory and is gone when the server stops.
+pub mod kv {
+    use alloc::vec::Vec;
+
+    use super::{Error, check, fetch, sys};
+
+    fn ttl(ttl_ms: u64) -> i64 {
+        i64::try_from(ttl_ms).unwrap_or(i64::MAX)
+    }
+
+    /// The value of a key, if it has one.
+    pub fn get(key: impl AsRef<[u8]>) -> Option<Vec<u8>> {
+        let key = key.as_ref();
+        fetch(|buf, cap| unsafe { sys::kv_get(key.as_ptr(), key.len(), buf, cap) }).ok()
+    }
+
+    /// Stores a value in place of what the key had. It stays until it is
+    /// deleted or replaced.
+    pub fn set(key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<(), Error> {
+        set_for(key, value, 0)
+    }
+
+    /// Stores a value that is gone after `ttl_ms` milliseconds (0: kept).
+    pub fn set_for(key: impl AsRef<[u8]>, value: impl AsRef<[u8]>, ttl_ms: u64) -> Result<(), Error> {
+        let (key, value) = (key.as_ref(), value.as_ref());
+        check(unsafe {
+            sys::kv_set(key.as_ptr(), key.len(), value.as_ptr(), value.len(), ttl(ttl_ms))
+        })
+    }
+
+    /// Removes a key. Says whether it was there.
+    pub fn delete(key: impl AsRef<[u8]>) -> bool {
+        let key = key.as_ref();
+        unsafe { sys::kv_delete(key.as_ptr(), key.len()) == 0 }
+    }
+
+    /// Adds to the number a key holds and returns the sum; a key that is not
+    /// there counts as 0. This is one step for all instances: two requests
+    /// that add at the same moment both count, which `get` followed by `set`
+    /// does not promise. The number is stored as decimal text.
+    /// [`Error::Invalid`] if the key holds something else.
+    pub fn add(key: impl AsRef<[u8]>, delta: i64) -> Result<i64, Error> {
+        add_for(key, delta, 0)
+    }
+
+    /// Like [`add`]. If this creates the key, it is gone `ttl_ms`
+    /// milliseconds later; a key that exists keeps the time it has. Counts
+    /// events per window of time.
+    pub fn add_for(key: impl AsRef<[u8]>, delta: i64, ttl_ms: u64) -> Result<i64, Error> {
+        let key = key.as_ref();
+        let mut sum = 0i64;
+        check(unsafe { sys::kv_add(key.as_ptr(), key.len(), delta, ttl(ttl_ms), &mut sum) })?;
+        Ok(sum)
+    }
 }
 
 /// Allocates memory the kernel frees by itself when the request ends. Good

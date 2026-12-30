@@ -34,6 +34,7 @@ use wasmtime::{
 
 use super::api::{self, Caps, ModRequest, ModState, RequestHead, ResponseDraft};
 use super::buffers::{Buffers, Held};
+use super::kv::Kv;
 use super::mem::{self, PAGE};
 use super::supervisor::Breaker;
 use super::watch::{LeakReport, Sample, WatchConfig, Watcher};
@@ -219,6 +220,8 @@ struct Mod {
     /// `mod_buffer_limit`: kernel memory holding this mod's request and
     /// response bodies.
     buffers: Arc<Buffers>,
+    /// The data its instances share, if it has the `kv` capability.
+    kv: Option<Arc<Kv>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -296,6 +299,10 @@ impl Mod {
                 usize::try_from(config.limits.max_body.max(config.limits.max_response))
                     .unwrap_or(usize::MAX),
             ),
+            kv: config
+                .caps
+                .kv
+                .then(|| Kv::new(usize::try_from(config.limits.kv_limit).unwrap_or(usize::MAX))),
         })
     }
 
@@ -305,6 +312,7 @@ impl Mod {
         let quota = usize::try_from(self.limits.memory_limit).unwrap_or(usize::MAX);
         let max_response = usize::try_from(self.limits.max_response).unwrap_or(usize::MAX);
         let mut state = ModState::new(Arc::clone(&self.name), quota, max_response);
+        state.kv = self.kv.clone();
         state.cpu.start(self.cpu_budget() * START_BUDGET);
         let mut store = Store::new(self.module.engine(), state);
         store.limiter(|state| &mut state.limits);
@@ -647,6 +655,7 @@ fn check_imports(module: &Module, name: &str, caps: Caps) -> Result<(), String> 
             "log" if !caps.log => "log",
             "resp_file" if !caps.static_files => "static",
             "ws_send" | "ws_close" | "ws_conn_id" if !caps.ws => "ws",
+            "kv_get" | "kv_set" | "kv_delete" | "kv_add" if !caps.kv => "kv",
             _ => continue,
         };
         return Err(format!(
