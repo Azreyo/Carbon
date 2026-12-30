@@ -154,7 +154,7 @@ Examples are in `mods/hello`, `mods/headers`, `mods/ws_echo` and `mods/c/`.
 ## WebSocket
 
 The kernel handles the handshake, frames, pings and closing; a mod on a `ws_route` decides what
-the messages mean. The echo endpoint of the C server is now the `ws_echo` mod:
+the messages mean. The echo endpoint of the earlier C server is now the `ws_echo` mod:
 
 ```conf
 enable_websocket = true
@@ -239,13 +239,13 @@ other ports.
 - Certificates and configuration are read at startup; changes need a restart.
 - The full sandbox needs Linux 6.7 or newer.
 - The release binary is large for a static file server, about 15 MB, mostly because it contains a
-  WebAssembly compiler, and it uses more memory than the C server.
+  WebAssembly compiler, and it uses more memory than the earlier C server.
 
 ## The C version
 
-The previous implementation, written in C on OpenSSL and nghttp2, is still in `src/`. It has no
-mods. Build it with `make` (development headers for OpenSSL, libnghttp2, libmagic and zlib are
-required) and run it as `./server`; `make test` and `make test-tls` run its tests.
+The previous implementation, written in C on OpenSSL and nghttp2, is kept on the `c-archive`
+branch as a way back. It has no mods and is not developed further. `git checkout c-archive`, then
+follow the README there.
 
 ## Contributing
 

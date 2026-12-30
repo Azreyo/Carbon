@@ -1,6 +1,6 @@
 #!/bin/sh
 # HTTPS / HTTP/2 / WSS smoke tests. Generates a throwaway self-signed
-# certificate, starts ./server with TLS on scratch ports and exercises it with
+# certificate, starts the server with TLS on scratch ports and exercises it with
 # curl and python. Usage: tests/tls_test.sh
 # CARBON_TEST_WRAPPER runs the server under another program, such as valgrind.
 set -eu
@@ -8,8 +8,9 @@ set -eu
 WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# CARBON_SERVER selects the binary under test (default: the C build)
-SERVER="${CARBON_SERVER:-$ROOT/server}"
+# CARBON_SERVER selects the binary under test (default: the release build;
+# tests/rust_tests.sh builds it and the mods first)
+SERVER="${CARBON_SERVER:-$ROOT/target/release/carbon}"
 HTTP_PORT="${CARBON_TEST_PORT:-18080}"
 HTTPS_PORT="${CARBON_TEST_HTTPS_PORT:-18443}"
 RUN_DIR="$(mktemp -d)"
@@ -41,10 +42,16 @@ ssl_key_path = ssl/key.pem
 proxy_pass = /proxy/ http://127.0.0.1:$BACKEND_PORT/
 EOF
 
-# More configuration for the server under test, such as the mod that answers
-# WebSocket messages in the Rust kernel (see tests/rust_tests.sh)
+# WebSocket messages are answered by a mod. Without CARBON_EXTRA_CONF that is
+# the echo mod on every path; with it, the named file is appended instead.
 if [ -n "${CARBON_EXTRA_CONF:-}" ]; then
     cat "$CARBON_EXTRA_CONF" >> "$RUN_DIR/server.conf"
+else
+    cat >> "$RUN_DIR/server.conf" <<EOF
+mod = ws_echo $ROOT/mods/target/wasm32-unknown-unknown/release/ws_echo.wasm
+mod_allow = ws_echo ws
+ws_route = / ws_echo
+EOF
 fi
 
 cd "$RUN_DIR"

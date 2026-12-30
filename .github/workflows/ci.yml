@@ -5,175 +5,11 @@ permissions:
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [ main, dev, rust-kernel ]
   pull_request:
-    branches: [ main, dev ]
+    branches: [ main, dev, rust-kernel ]
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    env:
-      C_INCLUDE_PATH: /usr/include:/usr/local/include
-      LIBRARY_PATH: /usr/lib:/usr/local/lib:/usr/lib/x86_64-linux-gnu
-    steps:
-      - name: Install build dependencies
-        run: |
-          set -e
-          SUDO=""
-          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
-          if command -v apt-get >/dev/null 2>&1; then
-            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
-            $SUDO apt-get install -y \
-              build-essential \
-              libssl-dev \
-              libmagic-dev \
-              libnghttp2-dev \
-              pkg-config \
-              file || true
-          elif command -v apk >/dev/null 2>&1; then
-            $SUDO apk update || true
-            $SUDO apk add --no-cache \
-              build-base \
-              openssl-dev \
-              file-dev \
-              nghttp2-dev \
-              zlib-dev \
-              pkgconf \
-              file || true
-          fi
-      - name: Check out the repository
-        # Plain git: the repository only allows actions it owns
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init -q .
-          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "$GITHUB_SHA"
-          git checkout -q FETCH_HEAD
-      - name: Build project
-        run: make clean && make INCLUDES="-I/usr/include -I/usr/local/include" || make INCLUDES="-I/usr/include -I/usr/local/include"
-
-  test:
-    runs-on: ubuntu-latest
-    needs: build
-    env:
-      C_INCLUDE_PATH: /usr/include:/usr/local/include
-      LIBRARY_PATH: /usr/lib:/usr/local/lib:/usr/lib/x86_64-linux-gnu
-    steps:
-      - name: Ensure test dependencies
-        run: |
-          set -e
-          SUDO=""
-          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
-          if command -v apt-get >/dev/null 2>&1; then
-            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
-            $SUDO apt-get install -y \
-              build-essential \
-              libssl-dev \
-              libmagic-dev \
-              libnghttp2-dev \
-              pkg-config \
-              file || true
-          elif command -v apk >/dev/null 2>&1; then
-            $SUDO apk update || true
-            $SUDO apk add --no-cache \
-              build-base \
-              openssl-dev \
-              file-dev \
-              nghttp2-dev \
-              zlib-dev \
-              pkgconf \
-              file || true
-          fi
-      - name: Check out the repository
-        # Plain git: the repository only allows actions it owns
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init -q .
-          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "$GITHUB_SHA"
-          git checkout -q FETCH_HEAD
-      - name: Build and run tests
-        run: |
-          make clean && make INCLUDES="-I/usr/include -I/usr/local/include"
-          # Verify the binary was created
-          test -f server && echo "✓ Server binary built successfully"
-          # Basic smoke tests - verify it's a valid ELF executable
-          file server | grep -q "ELF.*executable" && echo "✓ Server executable is valid"
-          # Black-box tests against a running server (plain HTTP, then TLS/HTTP/2)
-          make test
-          make test-tls
-
-  security-scan:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install security tools
-        run: |
-          set -e
-          SUDO=""
-          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
-          if command -v apt-get >/dev/null 2>&1; then
-            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
-            $SUDO apt-get install -y flawfinder cppcheck || true
-          elif command -v apk >/dev/null 2>&1; then
-            $SUDO apk update || true
-            $SUDO apk add --no-cache cppcheck || true
-          fi
-      - name: Check out the repository
-        # Plain git: the repository only allows actions it owns
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init -q .
-          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "$GITHUB_SHA"
-          git checkout -q FETCH_HEAD
-      - name: Run Flawfinder
-        run: |
-          flawfinder --minlevel=1 --html --context src/ > flawfinder-report.html || true
-          flawfinder --minlevel=1 src/ || true
-      - name: Run Cppcheck security analysis
-        run: |
-          cppcheck --enable=warning,style,performance,portability --error-exitcode=0 \
-            --suppress=missingIncludeSystem src/ 2>&1 | tee cppcheck-security.txt
-
-  code-quality:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install code quality tools
-        run: |
-          set -e
-          SUDO=""
-          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
-          if command -v apt-get >/dev/null 2>&1; then
-            $SUDO apt-get update -o Acquire::ForceIPv4=true || true
-            $SUDO apt-get install -y cppcheck clang-format clang-tidy || true
-          elif command -v apk >/dev/null 2>&1; then
-            $SUDO apk update || true
-            $SUDO apk add --no-cache cppcheck clang-extra-tools || true
-          fi
-      - name: Check out the repository
-        # Plain git: the repository only allows actions it owns
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          git init -q .
-          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch -q --depth 1 origin "$GITHUB_SHA"
-          git checkout -q FETCH_HEAD
-      - name: Run Cppcheck
-        run: |
-          cppcheck --enable=all --inconclusive --error-exitcode=0 \
-            --suppress=missingIncludeSystem \
-            --suppress=unusedFunction \
-            src/ 2>&1 | tee cppcheck-report.txt
-      - name: Check code formatting
-        run: |
-          find src/ -name "*.c" -o -name "*.h" | while read file; do
-            clang-format -style=file -output-replacements-xml "$file" | grep -q "<replacement " && echo "Format issues in $file" || true
-          done
-
   rust-check:
     runs-on: ubuntu-latest
     # No cache action: the repository only allows actions it owns
@@ -263,8 +99,8 @@ jobs:
         run: |
           rustup toolchain install
           rustup target add wasm32-unknown-unknown
-      - name: Run the black-box suites
-        run: tests/rust_tests.sh
+      - name: Run the black-box suites and the load test
+        run: tests/rust_tests.sh stress
 
   docker-build:
     runs-on: ubuntu-latest

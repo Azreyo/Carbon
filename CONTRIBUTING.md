@@ -12,7 +12,6 @@ what a pull request needs before it can be merged.
 - [Code style](#code-style)
 - [Conventions in the code base](#conventions-in-the-code-base)
 - [Testing](#testing)
-- [The C server](#the-c-server)
 - [Pull requests](#pull-requests)
 - [Where help is useful](#where-help-is-useful)
 - [License](#license)
@@ -25,7 +24,7 @@ Be respectful in issues, reviews and pull requests. Criticise code, not people.
 
 Carbon is developed on the `rust-kernel` branch as a Rust program: the kernel in `kernel/` and
 mods, which are WebAssembly programs, in `mods/` with their SDK in `sdk/`. The earlier C server is
-still in `src/`; see [The C server](#the-c-server) if you work on it.
+kept on the `c-archive` branch as a way back and is not developed further.
 
 You need Linux, `rustup` and a C compiler (the TLS cryptography library is built from C). The
 tests also need Python 3, `openssl` and `curl` with HTTP/2 support. `rust-toolchain.toml` selects
@@ -121,8 +120,7 @@ ports 18080, 18081 (a test backend; 18082 must be free too) and 18443. Set `CARB
 `CARBON_TEST_BACKEND_PORT` and `CARBON_TEST_HTTPS_PORT` to use others. To run one suite against a
 binary you built: `CARBON_SERVER=$PWD/target/release/carbon tests/mod_test.sh`.
 
-`tests/run_tests.sh`, `tests/tls_test.sh` and `tests/smoke_test.py` are shared with the C server,
-so a change to them must pass against both. When you add a check to `tests/smoke_test.py`, make it
+When you add a check to `tests/smoke_test.py`, make it
 depend only on files in `www/` or on the files `tests/run_tests.sh` creates (`large.bin`,
 `subdir/`, `escape.conf`), and skip it cleanly if the file is missing. The script is also meant
 to run against any server that is already running: `tests/smoke_test.py HOST PORT`.
@@ -130,23 +128,6 @@ to run against any server that is already running: `tests/smoke_test.py HOST POR
 Checks of what a mod must not be able to do go into `tests/mod_test.py`, with a test mod in
 `mods/tests/`. Checks of what the sandboxed process must not be able to do go into
 `kernel/tests/sandbox.rs`.
-
-## The C server
-
-The previous implementation in `src/` builds with GCC and GNU Make and needs the development
-headers for OpenSSL, libnghttp2, libmagic and zlib:
-
-```sh
-sudo apt-get install build-essential pkg-config libssl-dev libnghttp2-dev libmagic-dev zlib1g-dev
-make                                     # -Werror: a new warning fails the build
-make test && make test-tls               # the shared suites against ./server
-make asan && make test && make test-tls  # the same under ASan and UBSan
-make clean && make                       # restore the normal build afterwards
-```
-
-Its style: 4-space indentation, Allman braces, lines up to 100 characters, `snake_case`, a `_t`
-suffix for new types, bounded string functions, every return value checked and every resource
-released on every error path.
 
 ## Pull requests
 

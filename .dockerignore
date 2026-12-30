@@ -9,8 +9,6 @@ server
 **/target/
 pgo-data/
 
-# The old C server is not part of the image
-src/
 Makefile
 
 # Local configuration and secrets

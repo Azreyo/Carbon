@@ -1,5 +1,5 @@
 #!/bin/sh
-# Starts ./server on a scratch port with the repo's www/ directory, runs the
+# Starts the server on a scratch port with the repo's www/ directory, runs the
 # smoke tests (or, with "stress", the load test) against it, then shuts the
 # server down. Usage: tests/run_tests.sh [smoke|stress]
 #
@@ -12,8 +12,9 @@ MODE="${1:-smoke}"
 WRAPPER="${CARBON_TEST_WRAPPER:-}"
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-# CARBON_SERVER selects the binary under test (default: the C build)
-SERVER="${CARBON_SERVER:-$ROOT/server}"
+# CARBON_SERVER selects the binary under test (default: the release build;
+# tests/rust_tests.sh builds it and the mods first)
+SERVER="${CARBON_SERVER:-$ROOT/target/release/carbon}"
 PORT="${CARBON_TEST_PORT:-18080}"
 BACKEND_PORT="${CARBON_TEST_BACKEND_PORT:-18081}"
 RUN_DIR="$(mktemp -d)"
@@ -49,10 +50,16 @@ proxy_timeout = 2
 proxy_max_body = 65536
 EOF
 
-# More configuration for the server under test, such as the mod that answers
-# WebSocket messages in the Rust kernel (see tests/rust_tests.sh)
+# WebSocket messages are answered by a mod. Without CARBON_EXTRA_CONF that is
+# the echo mod on every path; with it, the named file is appended instead.
 if [ -n "${CARBON_EXTRA_CONF:-}" ]; then
     cat "$CARBON_EXTRA_CONF" >> "$RUN_DIR/server.conf"
+else
+    cat >> "$RUN_DIR/server.conf" <<EOF
+mod = ws_echo $ROOT/mods/target/wasm32-unknown-unknown/release/ws_echo.wasm
+mod_allow = ws_echo ws
+ws_route = / ws_echo
+EOF
 fi
 
 cd "$RUN_DIR"

@@ -20,8 +20,8 @@ Security vulnerabilities must not be reported here. See SECURITY.md.
 - Commit: <!-- output of `git rev-parse --short HEAD` -->
 - Distribution: <!-- e.g. Debian 12, Ubuntu 24.04, Alpine (Docker image) -->
 - Architecture: <!-- e.g. x86_64, aarch64 -->
-- Compiler: <!-- output of `gcc --version | head -1` -->
-- Build target: <!-- make, make debug, make release, make asan, Docker -->
+- Toolchain: <!-- output of `rustc --version` -->
+- Build: <!-- cargo build --release, debug build, Docker -->
 
 ## Configuration
 
@@ -53,7 +53,7 @@ max_threads =
 ## Logs
 
 <!-- Relevant lines from the log file (log/server.log by default). Remove client IP addresses
-     you do not want to publish. For crashes, a backtrace or a `make asan` report helps most. -->
+     you do not want to publish. For crashes, a backtrace helps most (`RUST_BACKTRACE=1`). -->
 
 ```
 ```

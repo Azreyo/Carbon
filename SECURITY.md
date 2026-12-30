@@ -4,8 +4,8 @@
 
 | Version                          | State                                                |
 | -------------------------------- | ---------------------------------------------------- |
-| `main` (C server)                | Security fixes are made here; run a recent commit    |
-| 3.0.0-dev, `rust-kernel` branch  | Rust rewrite, in development; reports are welcome    |
+| 3.0.0-dev, `rust-kernel` branch  | In development; security fixes are made here         |
+| C server, `c-archive` branch     | Archived as a way back; not developed further        |
 
 This document describes the Rust server.
 
@@ -30,7 +30,6 @@ In scope:
 
 - the server code in `kernel/` and the mod SDKs in `sdk/`
 - a mod escaping its limits or reaching something it was not granted
-- the C server in `src/`
 - the Docker image built from this repository's `Dockerfile` and `entrypoint.sh`
 
 Out of scope:

@@ -4,9 +4,8 @@ This document describes how the Carbon server behaves, how it is configured and 
 organised. It covers the Rust server, version `3.0.0-dev`. For mods, see
 [mods/README.md](mods/README.md).
 
-The previous implementation, written in C, is still in the repository in `src/` and is built with
-`make`. This document does not describe it, except in
-[Differences from the C server](#14-differences-from-the-c-server).
+The previous implementation, written in C, is kept on the `c-archive` branch. This document does
+not describe it, except in [Differences from the C server](#14-differences-from-the-c-server).
 
 Limits and timeouts named as constants are compile-time values in the source. They are not
 configuration options.
@@ -752,8 +751,11 @@ process and checks what it can still do.
 | `tests/mod_test.sh` | `mod_test.py`, rejection of bad mods, and mods over HTTPS and HTTP/2 |
 | `tests/run_tests.sh stress` | `stress_test.py`, only with the `stress` argument |
 
-`run_tests.sh` and `tls_test.sh` test the C binary `./server` unless `CARBON_SERVER` names another
-binary; `rust_tests.sh` sets it. `CARBON_PROFILE=debug` tests the debug build. The ports are 18080
+`run_tests.sh` and `tls_test.sh` test `target/release/carbon` unless `CARBON_SERVER` names another
+binary, and put the `ws_echo` mod on `/` unless `CARBON_EXTRA_CONF` names a file with other
+configuration to append. `rust_tests.sh` builds the server and the mods first;
+`CARBON_PROFILE=debug` makes it test the debug build. The `Makefile` holds shortcuts: `make`,
+`make test`, `make stress`, `make lint`. The ports are 18080
 (HTTP), 18443 (HTTPS) and 18081 (proxy test backend) and can be changed with `CARBON_TEST_PORT`,
 `CARBON_TEST_HTTPS_PORT` and `CARBON_TEST_BACKEND_PORT`.
 
@@ -761,8 +763,8 @@ binary; `rust_tests.sh` sets it. `CARBON_PROFILE=debug` tests the debug build. T
 
 ## 14. Differences from the C server
 
-The Rust server reads the same configuration keys as the C server, plus `sandbox` and the mod keys.
-Behaviour differs as follows.
+The C server is the previous implementation, on the `c-archive` branch. The Rust server reads the
+same configuration keys, plus `sandbox` and the mod keys. Behaviour differs as follows.
 
 | Area | Rust server |
 |---|---|
