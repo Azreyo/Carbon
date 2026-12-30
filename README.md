@@ -122,6 +122,10 @@ proxy_pass = /api/ http://app/
 
 A backend that does not connect or fails its health check is left out until it works again.
 
+Several Carbon machines can serve one site this way. A machine behind another names it in
+`trusted_proxy` to learn the addresses of the clients. See
+[Several machines](DOCUMENTATION.md#several-machines).
+
 ## Mods
 
 A complete mod in Rust:
@@ -246,8 +250,9 @@ other ports.
   `mod_max_response`.
 - An instance of a mod keeps no dependable state: instances are replaced from time to time, and
   two events of one WebSocket connection may run in different instances. What a mod wants to keep
-  goes into its key-value data, which all its instances share. That data is held in memory: it is
-  lost on a restart and is not shared between machines or between mods.
+  goes into its key-value data, which all its instances share. That data is held in memory on one
+  machine and is lost on a restart. To use it from several machines, run the mod on one of them
+  and forward its routes there. Mods do not share data with each other.
 - Proxy backends must be plain HTTP over IPv4 and are resolved once at startup. Each request opens
   a new backend connection, and WebSocket upgrades are not forwarded. A group of backends has no
   weights and does not keep a client on one backend.

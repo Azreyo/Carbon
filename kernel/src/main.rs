@@ -108,6 +108,18 @@ fn run(config: config::Config) -> ExitCode {
         fatal!(quiet, Category::Security, "{message}");
         return ExitCode::FAILURE;
     }
+    if !config.trusted_proxies.is_empty() {
+        let proxies: Vec<String> = config
+            .trusted_proxies
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        log_info!(
+            Category::Security,
+            "The client address is read from X-Forwarded-For on connections from: {}",
+            proxies.join(", ")
+        );
+    }
 
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     runtime.enable_all();

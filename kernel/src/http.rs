@@ -315,6 +315,36 @@ fn https_redirect(config: &Config, req: &RequestInfo<'_>, keep_alive: bool) -> R
     }
 }
 
+/// The address a request counts for. It is the peer of the connection,
+/// unless the peer is a proxy the configuration trusts (`trusted_proxy`):
+/// then it is the last address in `X-Forwarded-For` that is not such a proxy
+/// itself. That entry was written by a trusted proxy; what stands before it
+/// may come from the client and is not read. Without a readable entry the
+/// request counts for the proxy.
+pub fn client_address(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> IpAddr {
+    if !trusted.contains(&peer.to_canonical()) {
+        return peer;
+    }
+    let mut client = peer.to_canonical();
+    let entries = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .rev()
+        .flat_map(|value| value.as_bytes().rsplit(|&byte| byte == b','));
+    // A chain cannot be longer than the proxies there are
+    for entry in entries.take(trusted.len() + 1) {
+        let address = std::str::from_utf8(entry)
+            .ok()
+            .and_then(|text| text.trim().parse::<IpAddr>().ok());
+        let Some(address) = address else { break };
+        client = address.to_canonical();
+        if !trusted.contains(&client) {
+            break;
+        }
+    }
+    client
+}
+
 fn too_many_requests(req: &RequestInfo<'_>) -> Response<Body> {
     status_response(
         StatusCode::TOO_MANY_REQUESTS,
@@ -332,6 +362,7 @@ pub async fn handle(
 ) -> Result<Response<impl HttpBody<Data = Bytes, Error = io::Error>>, Infallible> {
     let guard = ActiveGuard::new(Arc::clone(&conn));
     conn.touch();
+    let client = client_address(conn.ip, request.headers(), &kernel.config.trusted_proxies);
     let served = conn.requests.fetch_add(1, Ordering::Relaxed) + 1;
 
     let keep_alive = request.version() >= Version::HTTP_2
@@ -359,13 +390,13 @@ pub async fn handle(
             None
         } else if needs_tls {
             Some(https_redirect(&kernel.config, &req, false))
-        } else if !kernel.rate_limiter.check(conn.ip) {
+        } else if !kernel.rate_limiter.check(client) {
             Some(too_many_requests(&req))
         } else if upgrade && !websocket::origin_allowed(request.headers(), conn.tls) {
             log_warn!(
                 Category::Security,
                 "{} WebSocket upgrade from foreign origin refused",
-                conn.ip
+                client
             );
             Some(status_response(StatusCode::FORBIDDEN, &req, false, None))
         } else {
@@ -376,18 +407,18 @@ pub async fn handle(
     let mut response = match (refused, target) {
         (Some(response), _) => response,
         (None, _) if let Some(module) = ws_target => {
-            websocket::upgrade(&kernel, &conn, request, module).await
+            websocket::upgrade(&kernel, &conn, client, request, module).await
         }
         (None, Target::Proxy(route)) => {
             kernel
                 .proxy
-                .forward(route, request, &conn, keep_alive)
+                .forward(route, request, client, conn.tls, keep_alive)
                 .await
         }
         (None, Target::Mod(index)) => {
             kernel
                 .mods
-                .handle(index, request, &kernel, &conn, keep_alive)
+                .handle(index, request, &kernel, client, keep_alive)
                 .await
         }
         (None, Target::Static) => {
@@ -404,7 +435,7 @@ pub async fn handle(
                 status_response(StatusCode::BAD_REQUEST, &req, false, None)
             } else if needs_tls {
                 https_redirect(&kernel.config, &req, keep_alive)
-            } else if !kernel.rate_limiter.check(conn.ip) {
+            } else if !kernel.rate_limiter.check(client) {
                 too_many_requests(&req)
             } else {
                 let response = kernel.static_files.serve(&req).await;
@@ -413,7 +444,7 @@ pub async fn handle(
                         Category::Security,
                         "Blocked request for {} from {}",
                         uri.path(),
-                        conn.ip
+                        client
                     );
                 }
                 response
@@ -424,7 +455,7 @@ pub async fn handle(
     log_info!(
         Category::Http,
         "{} \"{} {}\" {}",
-        conn.ip,
+        client,
         method,
         uri,
         response.status().as_u16()
@@ -440,4 +471,107 @@ pub async fn handle(
         inner,
         _guard: guard,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(peer: &str, forwarded: &[&str], trusted: &[&str]) -> String {
+        let mut headers = HeaderMap::new();
+        for value in forwarded {
+            headers.append("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        }
+        let trusted: Vec<IpAddr> = trusted.iter().map(|a| a.parse().unwrap()).collect();
+        client_address(peer.parse().unwrap(), &headers, &trusted).to_string()
+    }
+
+    #[test]
+    fn nobody_is_believed_unless_configured() {
+        assert_eq!(client("203.0.113.9", &["6.6.6.6"], &[]), "203.0.113.9");
+        assert_eq!(
+            client("203.0.113.9", &["6.6.6.6"], &["10.0.0.1"]),
+            "203.0.113.9"
+        );
+        // The address is the same without a trusted proxy, in whatever form it came
+        assert_eq!(client("::ffff:203.0.113.9", &[], &[]), "::ffff:203.0.113.9");
+    }
+
+    #[test]
+    fn a_trusted_proxy_names_the_client() {
+        let proxy = ["10.0.0.1"];
+        assert_eq!(client("10.0.0.1", &["203.0.113.9"], &proxy), "203.0.113.9");
+        assert_eq!(
+            client("::ffff:10.0.0.1", &["203.0.113.9"], &proxy),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            client("10.0.0.1", &[" 2001:db8::7 "], &proxy),
+            "2001:db8::7"
+        );
+        assert_eq!(
+            client("10.0.0.1", &["::ffff:203.0.113.9"], &proxy),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn only_what_a_trusted_proxy_wrote_is_read() {
+        let proxy = ["10.0.0.1"];
+        // A proxy that appends: the client's own entries stand before the true one
+        assert_eq!(
+            client("10.0.0.1", &["6.6.6.6, 203.0.113.9"], &proxy),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            client("10.0.0.1", &["6.6.6.6", "7.7.7.7,203.0.113.9"], &proxy),
+            "203.0.113.9"
+        );
+        // The client claims to be the proxy
+        assert_eq!(
+            client("10.0.0.1", &["10.0.0.1, 203.0.113.9"], &proxy),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_trusted_proxies_is_followed() {
+        let proxies = ["10.0.0.1", "10.0.0.2"];
+        assert_eq!(
+            client("10.0.0.2", &["6.6.6.6, 203.0.113.9, 10.0.0.1"], &proxies),
+            "203.0.113.9"
+        );
+        // Not past an address that is not trusted
+        assert_eq!(
+            client("10.0.0.2", &["203.0.113.9, 10.0.0.9"], &proxies),
+            "10.0.0.9"
+        );
+        // A request of a proxy's own counts for that proxy
+        assert_eq!(client("10.0.0.2", &["10.0.0.1"], &proxies), "10.0.0.1");
+        // A header of nothing but proxies ends after as many entries as there are proxies
+        let endless = ["10.0.0.1,"; 500].concat() + "10.0.0.1";
+        assert_eq!(client("10.0.0.2", &[&endless], &proxies), "10.0.0.1");
+    }
+
+    #[test]
+    fn a_header_that_cannot_be_read_leaves_the_proxy() {
+        let proxy = ["10.0.0.1"];
+        for forwarded in [
+            &[][..],
+            &[""],
+            &["unknown"],
+            &["203.0.113.9:4711"],
+            &["[2001:db8::7]"],
+            &["203.0.113.9,"],
+            &["203.0.113.9, garbage"],
+            &["203.0.113.9 203.0.113.10"],
+            &["203.0.113.9\t;"],
+        ] {
+            assert_eq!(
+                client("10.0.0.1", forwarded, &proxy),
+                "10.0.0.1",
+                "{forwarded:?}"
+            );
+        }
+    }
 }

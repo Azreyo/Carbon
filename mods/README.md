@@ -404,7 +404,9 @@ and `carbon_kv_add`. `mods/counter` is a complete example.
   bytes for each entry. **A full store refuses the write (-3) and drops
   nothing.** The mod makes room by deleting or by giving values a lifetime.
 - The data is in the server's memory. It is gone when the server stops, and
-  it is not shared with other machines.
+  it belongs to this one machine. For the same data on a site of several
+  machines, run the mod on one and forward its routes to it: see "Several
+  machines" in `DOCUMENTATION.md`.
 
 ## Capabilities
 
@@ -445,7 +447,7 @@ C names have the prefix `carbon_`.
 | `req_method(buf, cap)` | copy out: method | |
 | `req_path(buf, cap)` | copy out: path without query string | |
 | `req_query(buf, cap)` | copy out: query string without `?` | |
-| `req_client_ip(buf, cap)` | copy out: client address as text | |
+| `req_client_ip(buf, cap)` | copy out: client address as text; behind a `trusted_proxy`, the address that proxy reported | |
 | `req_header(name, name_len, buf, cap)` | copy out: first value of the header; -2 if absent; -4 for a bad name. The name is not case-sensitive | |
 | `req_body_len()` | length of the body | |
 | `req_body(offset, buf, cap)` | number of bytes copied from `offset`; -4 if `offset` is past the end | |

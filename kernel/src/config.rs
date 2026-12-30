@@ -2,6 +2,7 @@
 //! (src/config_parser.c, src/server_config.c).
 
 use crate::mods::api::Caps;
+use std::net::IpAddr;
 use std::path::Path;
 
 /// Log verbosity selected with `log_mode`.
@@ -48,6 +49,8 @@ pub struct Upstream {
 
 pub const PROXY_MAX_ROUTES: usize = 16;
 pub const MAX_UPSTREAMS: usize = 16;
+/// Most addresses `trusted_proxy` may name.
+pub const MAX_TRUSTED_PROXIES: usize = 16;
 pub const MAX_UPSTREAM_SERVERS: usize = 16;
 pub const MAX_MODS: usize = 32;
 pub const MAX_MOD_ROUTES: usize = 64;
@@ -153,6 +156,9 @@ pub struct Config {
     /// Largest request body (bytes) forwarded to a backend.
     pub proxy_max_body: u64,
     pub upstreams: Vec<Upstream>,
+    /// Proxies in front of this server (`trusted_proxy`): on their
+    /// connections the client is the one `X-Forwarded-For` names.
+    pub trusted_proxies: Vec<IpAddr>,
     pub mods: Vec<ModConfig>,
     pub mod_routes: Vec<ModRoute>,
     /// WebSocket connections under a prefix go to a mod (`ws_route`).
@@ -181,6 +187,7 @@ impl Default for Config {
             proxy_timeout: 60,
             proxy_max_body: 10 * 1024 * 1024,
             upstreams: Vec::new(),
+            trusted_proxies: Vec::new(),
             mods: Vec::new(),
             mod_routes: Vec::new(),
             ws_routes: Vec::new(),
@@ -352,6 +359,7 @@ fn parse(content: &[u8]) -> Result<Config, String> {
             "upstream_policy" | "upstream_check" => {
                 upstream_options.push((key.to_ascii_lowercase(), value.into(), number));
             }
+            "trusted_proxy" => add_trusted_proxies(&mut config.trusted_proxies, value, number)?,
             "proxy_timeout" => proxy_timeout.set(value, number),
             "proxy_max_body" => proxy_max_body.set(value, number),
             "mod" => {
@@ -410,6 +418,39 @@ fn parse(content: &[u8]) -> Result<Config, String> {
 }
 
 /// Reads `upstream = <name> <host[:port]> ...`. Lines with one name add up.
+/// `trusted_proxy = <address> [<address> ...]`; lines add up. Only the
+/// addresses of single machines: a name or a network could come to cover a
+/// machine nobody meant to believe.
+fn add_trusted_proxies(list: &mut Vec<IpAddr>, value: &str, line: usize) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("trusted_proxy on line {line} names no address"));
+    }
+    for word in value.split_ascii_whitespace() {
+        let address: IpAddr = word.parse().map_err(|_| {
+            format!(
+                "invalid trusted_proxy on line {line}: '{word}' is not an IP address \
+                 (names and networks are not accepted)"
+            )
+        })?;
+        let address = address.to_canonical();
+        if address.is_unspecified() {
+            return Err(format!(
+                "invalid trusted_proxy on line {line}: {word} is not the address of a machine"
+            ));
+        }
+        if list.contains(&address) {
+            continue;
+        }
+        if list.len() >= MAX_TRUSTED_PROXIES {
+            return Err(format!(
+                "more than {MAX_TRUSTED_PROXIES} trusted_proxy addresses (line {line})"
+            ));
+        }
+        list.push(address);
+    }
+    Ok(())
+}
+
 fn add_upstream(upstreams: &mut Vec<Upstream>, value: &str, line: usize) -> Result<(), String> {
     let mut words = value.split(is_space).filter(|word| !word.is_empty());
     let name = words.next().unwrap_or_default();
@@ -887,7 +928,8 @@ mod tests {
              sandbox = required\n\
              www_path = site\nmax_connections = 99\nssl_cert_path = c.pem\n\
              ssl_key_path = k.pem\nproxy_pass = /api/ http://backend:3000/v1/\n\
-             proxy_timeout = 5\nproxy_max_body = 12\n");
+             proxy_timeout = 5\nproxy_max_body = 12\n\
+             trusted_proxy = 10.0.0.1 ::ffff:10.0.0.2\ntrusted_proxy = fd00::1 10.0.0.1\n");
         let expected = Config {
             port: 81,
             https_port: 8443,
@@ -914,6 +956,10 @@ mod tests {
             proxy_timeout: 5,
             proxy_max_body: 12,
             upstreams: Vec::new(),
+            // Written once each, an IPv4 address in IPv6 clothing as IPv4
+            trusted_proxies: ["10.0.0.1", "10.0.0.2", "fd00::1"]
+                .map(|address| address.parse().unwrap())
+                .to_vec(),
             mods: Vec::new(),
             mod_routes: Vec::new(),
             ws_routes: Vec::new(),
@@ -966,6 +1012,14 @@ mod tests {
             ("upstream = app a:0\n", "invalid backend"),
             ("upstream = app a:b\n", "invalid backend"),
             ("upstream = app http://a\n", "invalid backend"),
+            ("trusted_proxy = 10.0.0.0/8\n", "is not an IP address"),
+            (
+                "trusted_proxy = 10.0.0.1 balancer.internal\n",
+                "is not an IP address",
+            ),
+            ("trusted_proxy = 10.0.0.1:8080\n", "is not an IP address"),
+            ("trusted_proxy = 0.0.0.0\n", "not the address of a machine"),
+            ("trusted_proxy = ::\n", "not the address of a machine"),
             (
                 "upstream_policy = app random\nupstream = app a\n",
                 "upstream_policy",

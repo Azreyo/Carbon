@@ -159,10 +159,14 @@ configuration.
 | `proxy_pass` | `<prefix> http://host[:port][/path]` | none | A route to a backend. At most 16 lines. The backend port defaults to 80. |
 | `proxy_timeout` | 1 to 3600 | `60` | Seconds. See [Reverse proxy](#6-reverse-proxy). |
 | `proxy_max_body` | 0 to 9223372036854775807 | `10485760` | Largest request body in bytes that is forwarded. |
+| `trusted_proxy` | `<address> [<address> ...]` | none | Proxies in front of this server whose `X-Forwarded-For` names the client. Lines add up. At most 16 addresses. See [Client address](#client-address). |
 
 In a `proxy_pass` line the prefix starts with `/`, is at most 127 bytes and contains no `?` or
 `#`. The URL is at most 299 bytes, the host at most 127 bytes and the path at most 127 bytes. The
 path contains no `?` or `#`. The scheme must be `http`.
+
+A `trusted_proxy` value is the IPv4 or IPv6 address of one machine. Names, networks such as
+`10.0.0.0/8`, and `0.0.0.0` are refused.
 
 ### Backend group keys
 
@@ -239,6 +243,7 @@ The following stop the server from starting.
 - There are more than 64 `mod_route` or `ws_route` lines.
 - A `mod_allow` line is malformed or names an unknown capability.
 - A mod's `mod_buffer_limit` is smaller than its `mod_max_body` or `mod_max_response`.
+- A `trusted_proxy` value is not the IP address of one machine, or there are more than 16.
 
 Lines about mods may appear in any order. A mod without a `mod_route` or `ws_route` prints a
 warning.
@@ -293,9 +298,31 @@ The server answers 301 to the same host, path and query string over `https`. The
 or not a plain host name or IP literal, `server_name` is used. A path that fails path
 normalisation gets 403. A target with characters outside printable ASCII gets 400.
 
+### Client address
+
+The client of a request is the address its connection came from. The rate limit, the log, a
+client's share of a mod's buffers and the address a mod is given all use it.
+
+Behind a proxy every connection comes from the proxy. `trusted_proxy` names such proxies:
+
+```conf
+trusted_proxy = 10.0.0.1 10.0.0.2
+```
+
+On a connection from a listed address, the client of each request is read from
+`X-Forwarded-For`: the last address in it that is not a listed proxy itself. A listed proxy wrote
+that entry. Entries before it may come from the client and are not read. If the header is missing,
+or the entry is not an IP address, the request counts for the proxy.
+
+Connections from other addresses are not affected: their `X-Forwarded-For` is not read. Whoever
+can connect from a listed address can name any client, so list only proxies you run and let
+nothing else on those machines reach this server. The log states the list at startup.
+
+`X-Forwarded-Proto` is not read. A request counts as HTTPS only if its own connection is.
+
 ### Rate limit
 
-Requests are counted per client address in windows of 60 seconds, starting with the client's first
+Requests are counted per [client address](#client-address) in windows of 60 seconds, starting with the client's first
 request. A request over the limit gets 429 with `Retry-After: 60`; on HTTP/1.x the connection is
 closed. Each WebSocket message counts as one request; a message over the limit closes the WebSocket
 connection with code 1008.
@@ -477,6 +504,45 @@ If every backend of a group is out, requests are still tried on them, so that th
 without waiting for a timer.
 
 The log names each backend that goes out or comes back.
+
+### Several machines
+
+Carbon servers have no protocol of their own to talk to each other. Several machines serve one
+site through the reverse proxy:
+
+- **Front servers** take the clients' connections and forward routes to the machines behind them.
+- **A data server** runs the mods that keep [key-value data](mods/README.md#key-value-data). Every
+  front forwards the routes of those mods to it, so a client sees the same data through any front.
+
+On each front server:
+
+```conf
+proxy_pass = /count/ http://10.0.0.20:8080/count/
+```
+
+On the data server:
+
+```conf
+port = 8080
+trusted_proxy = 10.0.0.1 10.0.0.2
+mod = counter mods/target/wasm32-unknown-unknown/release/counter.wasm
+mod_route = /count counter
+mod_allow = counter kv
+```
+
+- The data of a mod is on one machine. While that machine is down, its routes answer 502 on
+  every front and the rest of the site works. The data is in memory and is empty after a restart.
+- Without `trusted_proxy` the data server takes every request for one of the front: all clients
+  share one rate limit and one share of a mod's buffers, and a mod is given the front's address.
+- The servers talk plain HTTP and do not authenticate each other. Put them on a private network
+  and let only the fronts reach the port of the data server.
+- WebSocket upgrades are not forwarded. A mod with a `ws_route` runs on the server the clients
+  connect to.
+- Each server counts its own rate limit.
+- Mods that keep no data can run on every machine, behind a [group](#backend-groups).
+
+A front may also be another reverse proxy, if it appends the client address to `X-Forwarded-For`
+or sets the header to it.
 
 ### Path rewriting
 
@@ -739,6 +805,7 @@ the console and tries again on later lines.
 | Forwarded target | 2048 bytes | `TARGET_MAX` |
 | Proxy routes | 16 | `PROXY_MAX_ROUTES` |
 | Backend groups, backends in a group | 16 each | `MAX_UPSTREAMS`, `MAX_UPSTREAM_SERVERS` |
+| Trusted proxies | 16 | `MAX_TRUSTED_PROXIES` |
 | Connection attempt in a group of several backends | 2 s | `CONNECT_TRY` |
 | Backend left out after a failed connection | 10 s | `DOWN_TIME` |
 | Health check interval, time for an answer | 5 s, 2 s | `CHECK_INTERVAL`, `CHECK_TIMEOUT` |
@@ -818,6 +885,7 @@ process and checks what it can still do.
 | `tests/tls_test.sh` | HTTPS, HTTP/2 and WebSocket over TLS with a self-signed certificate |
 | `tests/mod_test.sh` | `mod_test.py`, rejection of bad mods, and mods over HTTPS and HTTP/2 |
 | `tests/lb_test.py` | Backend groups: round robin, failover, least connections, health checks |
+| `tests/cluster_test.py` | Two front servers and a data server: the same key-value data through both, `trusted_proxy`, the rate limit per client |
 | `tests/run_tests.sh stress` | `stress_test.py`, only with the `stress` argument |
 
 `run_tests.sh` and `tls_test.sh` test `target/release/carbon` unless `CARBON_SERVER` names another
@@ -859,6 +927,7 @@ same configuration keys, plus `sandbox` and the mod keys. Behaviour differs as f
 | Worker threads | `max_threads = 0` means one per CPU. |
 | Sandbox | The process confines itself (`sandbox`). |
 | Backend groups | `upstream` groups with failover and health checks. |
+| Client address behind a proxy | `trusted_proxy`: read from `X-Forwarded-For` on connections from the listed proxies. |
 | Extensions | Mods. |
 
 ---

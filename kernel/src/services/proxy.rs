@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, Sleep, timeout};
 
 use crate::config::{Balance, Config, ProxyRoute};
-use crate::http::{Body, Conn, RequestInfo, add_connection_headers, empty, status_response};
+use crate::http::{Body, RequestInfo, add_connection_headers, empty, status_response};
 use crate::logging::Category;
 use crate::{log_info, log_warn};
 
@@ -849,7 +849,8 @@ impl Proxy {
         &self,
         route: usize,
         request: Request<Incoming>,
-        conn: &Conn,
+        client: IpAddr,
+        tls: bool,
         keep_alive: bool,
     ) -> Response<Body> {
         let (parts, body) = request.into_parts();
@@ -881,8 +882,8 @@ impl Proxy {
             &backend.route,
             &parts,
             body.is_end_stream(),
-            conn.ip,
-            conn.tls,
+            client,
+            tls,
             self.max_body,
         ) {
             Ok(request) => request,

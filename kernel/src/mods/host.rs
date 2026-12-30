@@ -40,8 +40,7 @@ use super::supervisor::Breaker;
 use super::watch::{LeakReport, Sample, WatchConfig, Watcher};
 use crate::config::{Config, LeakAction, ModConfig, ModLimits};
 use crate::http::{
-    Body, Conn, Kernel, RequestInfo, add_connection_headers, add_security_headers, empty,
-    status_response,
+    Body, Kernel, RequestInfo, add_connection_headers, add_security_headers, empty, status_response,
 };
 use crate::logging::Category;
 use crate::services::websocket::{Message, Reply};
@@ -800,7 +799,7 @@ impl ModHost {
         index: usize,
         request: Request<Incoming>,
         kernel: &Kernel,
-        conn: &Conn,
+        client: IpAddr,
         keep_alive: bool,
     ) -> Response<Body> {
         let module = &self.mods[index];
@@ -834,7 +833,7 @@ impl ModHost {
         if body.size_hint().lower() > module.limits.max_body {
             return refuse(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        let read = read_body(body, max_body, &module.buffers, conn.ip);
+        let read = read_body(body, max_body, &module.buffers, client);
         let (body, held) = match tokio::time::timeout(BODY_TIMEOUT, read).await {
             Ok(Ok(body)) => body,
             Ok(Err(BodyError::TooLarge)) => return refuse(StatusCode::PAYLOAD_TOO_LARGE),
@@ -844,7 +843,7 @@ impl ModHost {
                     Category::Mod,
                     "[{}] mod_buffer_limit reached: a request from {} was refused",
                     module.name,
-                    conn.ip
+                    client
                 );
                 return busy("1", false);
             }
@@ -861,12 +860,12 @@ impl ModHost {
         };
 
         let request = ModRequest {
-            head: request_head(&parts.method, &parts.uri, &parts.headers, conn.ip),
+            head: request_head(&parts.method, &parts.uri, &parts.headers, client),
             body,
             held,
             ws: None,
         };
-        let call = tokio::spawn(Arc::clone(module).run(slot, request, conn.ip, Call::Request));
+        let call = tokio::spawn(Arc::clone(module).run(slot, request, client, Call::Request));
         let outcome = call.await.unwrap_or_else(|error| {
             log_error!(
                 Category::Mod,
@@ -884,7 +883,7 @@ impl ModHost {
                     Category::Security,
                     "Blocked request for {} from {} (mod '{}')",
                     path,
-                    conn.ip,
+                    client,
                     module.name
                 );
             }
@@ -1219,12 +1218,12 @@ impl ModHost {
 
     /// Asks the mod on a `ws_route` whether a connection may be opened. The
     /// request has passed the kernel's own handshake checks.
-    pub async fn ws_open<B>(&self, index: usize, request: &Request<B>, conn: &Conn) -> WsOpen {
+    pub async fn ws_open<B>(&self, index: usize, request: &Request<B>, client: IpAddr) -> WsOpen {
         let module = &self.mods[index];
         let session = WsSession {
             module: Arc::clone(module),
-            head: request_head(request.method(), request.uri(), request.headers(), conn.ip),
-            client: conn.ip,
+            head: request_head(request.method(), request.uri(), request.headers(), client),
+            client,
             id: module.next_connection.fetch_add(1, Ordering::Relaxed),
         };
         let req = RequestInfo::of(request, false);

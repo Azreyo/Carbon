@@ -143,6 +143,7 @@ fn handshake(method: &Method, version: Version, headers: &HeaderMap) -> Option<H
 pub async fn upgrade(
     kernel: &Arc<Kernel>,
     conn: &Arc<Conn>,
+    client: IpAddr,
     request: Request<Incoming>,
     module: usize,
 ) -> Response<Body> {
@@ -154,15 +155,15 @@ pub async fn upgrade(
         let req = RequestInfo::of(&request, false);
         return status_response(StatusCode::BAD_REQUEST, &req, false, None);
     };
-    let (session, extra_headers, greeting) = match kernel.mods.ws_open(module, &request, conn).await
-    {
-        WsOpen::Accepted(session, headers, greeting) => (session, headers, greeting),
-        WsOpen::Refused(response) => return response,
-    };
+    let (session, extra_headers, greeting) =
+        match kernel.mods.ws_open(module, &request, client).await {
+            WsOpen::Accepted(session, headers, greeting) => (session, headers, greeting),
+            WsOpen::Refused(response) => return response,
+        };
     log_info!(
         Category::WebSocket,
         "{} WebSocket upgrade {}",
-        conn.ip,
+        client,
         request.uri()
     );
 
@@ -172,6 +173,7 @@ pub async fn upgrade(
     let stopping = kernel.stopping.clone();
     let kernel = Arc::clone(kernel);
     tokio::spawn(async move {
+        let _permit = conn;
         // Resolves once the 101 response has been written
         let io = match timeout(SEND_TIMEOUT, upgraded).await {
             Ok(Ok(io)) => TokioIo::new(io),
@@ -180,7 +182,7 @@ pub async fn upgrade(
                     log_debug!(
                         Category::WebSocket,
                         "WebSocket upgrade of {} failed: {err}",
-                        conn.ip
+                        client
                     );
                 }
                 // The mod accepted a connection that never came to be
@@ -193,7 +195,7 @@ pub async fn upgrade(
         log_debug!(
             Category::WebSocket,
             "WebSocket connection from {} {end}",
-            conn.ip
+            client
         );
     });
 

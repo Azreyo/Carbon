@@ -156,6 +156,13 @@ connection or fails its health check. What a client sends, and how a backend ans
 request, does not take a backend out. A request is passed to another backend only before any of
 it has been sent, so no request reaches two backends.
 
+With `trusted_proxy`, the server reads the client address from `X-Forwarded-For` on connections
+from the listed addresses, and only the entry such a proxy wrote. It is off unless configured and
+accepts single IP addresses, not names or networks. Whoever can connect from a listed address can
+pose as any client to the rate limit, the log and the mods. List only proxies you run, and let
+nothing else on those machines reach the server. Servers that work together talk plain HTTP and
+do not authenticate each other: keep that traffic on a private network.
+
 ### Docker
 
 The image runs the server as the unprivileged `carbon` user. `docker-compose.yml` also drops all
