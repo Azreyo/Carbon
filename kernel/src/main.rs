@@ -107,6 +107,7 @@ fn run(config: config::Config, config_path: &Path) -> ExitCode {
     // Asked now: inside the sandbox the answer would ignore a container's limit
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
 
+    warn_about_root();
     // Everything that needs the whole operating system is done. From here
     // on, and before the first thread, the first listener and the first
     // instruction of a mod, the kernel keeps only what serving needs.
@@ -189,6 +190,19 @@ fn run(config: config::Config, config_path: &Path) -> ExitCode {
     }
 }
 
+/// The sandbox holds for root too, but what it leaves open (the web root,
+/// the log directory, the configured ports) root uses with the rights of
+/// root. The server never gives those up, so it says when it has them.
+fn warn_about_root() {
+    if rustix::process::geteuid().is_root() {
+        log_warn!(
+            Category::Security,
+            "Running as root: the server keeps the rights of root while it serves. Start it \
+             as a user of its own; a port below 1024 needs only CAP_NET_BIND_SERVICE"
+        );
+    }
+}
+
 /// Confines the process to what the configuration needs (`sandbox.rs`).
 /// Fewest and most threads that read files from disk and compress them.
 const MIN_FILE_THREADS: usize = 8;
@@ -263,6 +277,7 @@ fn enter_sandbox(config: &config::Config, web_root: &Path) -> Result<(), String>
         );
     }
     let report = sandbox::enter(&plan)?;
+    // Complete means all of it: every rule in force, on every thread
     if report.complete() {
         log_info!(
             Category::Security,
@@ -276,9 +291,13 @@ fn enter_sandbox(config: &config::Config, web_root: &Path) -> Result<(), String>
             "sandbox = required, but this system cannot restrict: {missing}"
         ));
     }
+    let enforced = match report.enforced() {
+        enforced if enforced.is_empty() => "nothing".to_owned(),
+        enforced => enforced.join(", "),
+    };
     log_warn!(
         Category::Security,
-        "Sandbox incomplete, this system cannot restrict: {missing}"
+        "Sandbox incomplete, this system cannot restrict: {missing}. Restricted: {enforced}"
     );
     Ok(())
 }

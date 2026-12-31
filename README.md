@@ -92,7 +92,7 @@ are the most used keys:
 All keys, including the proxy and mod limits, are described in [DOCUMENTATION.md](DOCUMENTATION.md).
 
 With `sandbox = on`, a system that cannot enforce every restriction gets those it can and a
-warning in the log: file rules need Linux 5.13 and network rules Linux 6.7. With `required`, the
+warning in the log: file rules need Linux 5.13, network rules Linux 6.7 and signal rules Linux 6.12. With `required`, the
 server refuses to start instead.
 
 For HTTPS on a test machine, generate a self-signed certificate:
@@ -258,7 +258,7 @@ other ports.
   a new backend connection, and WebSocket upgrades are not forwarded. A group of backends has no
   weights and does not keep a client on one backend.
 - Certificates and configuration are read at startup; changes need a restart.
-- The full sandbox needs Linux 6.7 or newer.
+- The full sandbox, and with it `sandbox = required`, needs Linux 6.12 or newer.
 - The release binary is large for a static file server, about 15 MB, mostly because it contains a
   WebAssembly compiler, and it uses more memory than the earlier C server.
 

@@ -759,8 +759,8 @@ itself, for the case of a flaw in the server or one of its libraries.
 |---|---|---|
 | Files | Landlock | Reading below the web root. Creating, writing, truncating and removing files in the log directory. No program execution. |
 | Network | Landlock | Listening on `port` (and `https_port` with `use_https`). Connecting to the port numbers of the `proxy_pass` backends, including those of every `upstream` in use. |
-| System calls | seccomp | A fixed list. Other calls fail with `EPERM`. Sockets are limited to TCP, plus local socket pairs. No new executable memory. |
-| Privileges and signals | Landlock, seccomp | No new privileges. No signals to processes outside the sandbox. |
+| System calls | seccomp | A fixed list. Other calls fail with `EPERM`. Sockets are limited to TCP (no MPTCP, SCTP or SMC), plus local socket pairs. Data is sent on connections only, never to an address. Only the socket options `SO_REUSEADDR` and `TCP_NODELAY` can be set. `fcntl` is limited to reading and setting descriptor flags and duplicating a descriptor; `F_SETOWN`, `F_SETSIG` and `O_ASYNC` are refused. Threads can be created; processes and namespaces cannot (`clone` is allowed for threads only, `clone3` answers `ENOSYS`). No new executable memory. |
+| Privileges and signals | Landlock, seccomp | No new privileges. No signals to other processes (seccomp; in addition Landlock from Linux 6.12, which also keeps abstract unix sockets inside). |
 
 Files that are already open stay usable. The network rules restrict port numbers, not addresses.
 
@@ -774,12 +774,23 @@ instruction. It cannot be left.
 
 | Value | Behaviour | Log |
 |---|---|---|
-| `on` | Enforce what the system supports. | `Sandbox on: files, network and system calls are restricted`, or a warning `Sandbox incomplete, this system cannot restrict: ...` |
+| `on` | Enforce what the system supports. | `Sandbox on: files, network and system calls are restricted` when everything is enforced. Otherwise a warning `Sandbox incomplete, this system cannot restrict: ... Restricted: ...` that names every missing part and what is in force. |
 | `required` | Enforce everything, or do not start. | `sandbox = required, but this system cannot restrict: ...` |
 | `off` | No restriction. | Warning `Sandbox off: the server process is not confined` |
 
-File rules need Landlock (Linux 5.13 or newer). Network rules need Linux 6.7 or newer. System call
-filtering needs seccomp.
+File rules need Landlock (Linux 5.13 or newer); truncation is covered from Linux 6.2 and commands
+to device files from Linux 6.10. Network rules need Linux 6.7. Keeping signals and abstract unix
+sockets inside needs Linux 6.12. System call filtering needs seccomp. `sandbox = required` starts
+only when all of this is enforced, so it needs Linux 6.12 or newer with Landlock enabled. It also
+needs a readable `/proc`: the server counts its threads in `/proc/self/task` before it enters the
+sandbox, and treats "cannot tell" as not verified.
+
+Landlock does not restrict reading the attributes of a file (size, dates, owner) by name, so the
+process can still ask whether a path outside the web root exists and what it is. It cannot open
+or list it.
+
+The server logs a warning when it is started as root. It does not give up root rights itself:
+start it as a user of its own. A port below 1024 needs only `CAP_NET_BIND_SERVICE`.
 
 ### Log directory
 

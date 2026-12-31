@@ -66,10 +66,14 @@ certificates and compiling the mods, before it starts a thread, listens or runs 
 - **Network** (Landlock, Linux 6.7): listening on the configured ports and connecting to the port
   numbers of the `proxy_pass` and `upstream` backends.
 - **System calls** (seccomp): an allowlist; others fail with `EPERM`. Only TCP sockets can be
-  created, and no new executable memory can be mapped.
+  created (no MPTCP, SCTP or SMC), data cannot be sent to an address (no TCP Fast Open connect),
+  only `SO_REUSEADDR` and `TCP_NODELAY` can be set, `fcntl` cannot direct signals, no process and
+  no namespace can be created, and no new executable memory can be mapped.
+- **Signals and abstract unix sockets** (Landlock, Linux 6.12): none reach a process outside.
 
-On a system that cannot enforce all of it, `on` applies what it can and logs a warning, and
-`required` refuses to start. The sandbox does not protect what the server legitimately holds: the
+On a system that cannot enforce all of it, `on` applies what it can and logs what is missing;
+`required` refuses to start unless every part is enforced (Linux 6.12 or newer, Landlock enabled,
+`/proc` readable). A warning is logged when the server runs as root. The sandbox does not protect what the server legitimately holds: the
 files in the web root, the log directory and the TLS key in its memory.
 
 ### Static files

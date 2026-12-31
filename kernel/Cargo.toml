@@ -24,7 +24,7 @@ http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
-rustix = { version = "1", features = ["fs", "rand"] }
+rustix = { version = "1", features = ["fs", "process", "rand"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 socket2 = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "signal", "sync", "macros", "io-util", "fs"] }
@@ -39,6 +39,8 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+# The sandbox test makes sockets and sets options the server itself never does
+rustix = { version = "1", features = ["net"] }
 
 # Enters the sandbox for real, so it needs a process of its own without the
 # test harness and its threads
