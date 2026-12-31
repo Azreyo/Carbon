@@ -62,6 +62,14 @@ fn open(request: &Request, response: &mut Response, socket: &mut Socket) -> Admi
             Admit::Accept
         }
         "trap" => panic!("open"),
+        // Takes a while to say yes: time for the client to go away meanwhile
+        "slow" => {
+            let start = carbon_mod::time_ms();
+            while carbon_mod::time_ms() - start < 20 {
+                core::hint::spin_loop();
+            }
+            Admit::Accept
+        }
         _ => Admit::Accept,
     }
 }

@@ -668,6 +668,14 @@ A connection that receives nothing for 30 seconds is pinged. If it stays silent 
 intervals, it is closed with code 1001. A connection counts against `max_connections` until it
 ends.
 
+A ping from the client is answered before anything more is read from the connection, so a client
+that sends pings and takes no pongs is not read from and runs into the send timeout. Pings and
+pongs from the client count for its rate limit, like messages.
+
+The frame buffers of a connection grow to the largest message it received and the largest reply it
+was sent, and stay that size until it ends. They are not part of `mod_buffer_limit`: the bound is
+`max_connections` times (`mod_max_body`, at most 1 MiB, plus `mod_max_response`).
+
 ### Close codes sent by the server
 
 | Code | Cause |
@@ -675,7 +683,7 @@ ends.
 | 1001 | Server shutdown, or an unresponsive client. |
 | 1002 | Protocol error. |
 | 1007 | Invalid UTF-8 in a text message. |
-| 1008 | A message was not complete after 30 seconds, or the client is over the rate limit. |
+| 1008 | A message was not complete after 30 seconds, or the client is over the rate limit with messages, pings or pongs. |
 | 1009 | Message or frame too large. |
 | 1011 | The mod failed. |
 | 1013 | The mod is switched off, all instances are busy, or `mod_buffer_limit` is reached. |
@@ -954,7 +962,7 @@ same configuration keys, plus `sandbox` and the mod keys. Behaviour differs as f
 | WebSocket limits | An oversized frame closes with 1009 (C: 1002). A message may total 1 MiB. |
 | WebSocket messages | A fragmented message is delivered as one. Fragment and UTF-8 rules are enforced. |
 | WebSocket handshake and close | The handshake requires HTTP/1.1 and no body. On TLS the `Origin` must be `https`. Closing waits up to 1 second for the peer. |
-| WebSocket and the rate limit | Messages count as requests. An unfinished message has 30 seconds. |
+| WebSocket and the rate limit | Messages, pings and pongs count as requests. An unfinished message has 30 seconds. |
 | Worker threads | `max_threads = 0` means one per CPU. |
 | Sandbox | The process confines itself (`sandbox`). |
 | Backend groups | `upstream` groups with failover and health checks. |

@@ -1073,6 +1073,7 @@ const CLOSE_TRY_LATER: u16 = 1013;
 
 /// A WebSocket connection whose events go to a mod. The connection itself
 /// (frames, pings, the close handshake) stays with the kernel.
+#[derive(Clone)]
 pub struct WsSession {
     module: Arc<Mod>,
     head: Arc<RequestHead>,
@@ -1158,6 +1159,11 @@ impl WsSession {
         usize::try_from(self.module.limits.max_body).unwrap_or(usize::MAX)
     }
 
+    /// The most the mod answers one event with (`mod_max_response`).
+    pub fn max_reply(&self) -> usize {
+        usize::try_from(self.module.limits.max_response).unwrap_or(usize::MAX)
+    }
+
     /// Hands a message to the mod. `Err` is the code to close the connection with.
     pub async fn message(&self, message: Message) -> Result<Reply, u16> {
         let (kind, body) = match message {
@@ -1209,6 +1215,45 @@ impl WsSession {
     }
 }
 
+/// The open event of a connection, while the mod is asked. The request that
+/// waits for it is dropped when the client goes away, but the event runs to
+/// its end: a mod that accepted the connection meanwhile would never hear
+/// that it is gone. Dropped unfinished, this tells the mod once the event
+/// is done.
+struct Opening {
+    event: Option<tokio::task::JoinHandle<Result<Outcome, Unserved>>>,
+    session: WsSession,
+}
+
+impl Opening {
+    async fn outcome(&mut self) -> Result<Outcome, Unserved> {
+        let Some(event) = self.event.as_mut() else {
+            return Err(Unserved::Failed);
+        };
+        let outcome = event.await.unwrap_or(Err(Unserved::Failed));
+        self.event = None;
+        outcome
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let Some(event) = self.event.take() else {
+            return;
+        };
+        // No runtime: the server is ending, and nobody is told anything
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let session = self.session.clone();
+        runtime.spawn(async move {
+            if matches!(event.await, Ok(Ok(Outcome::Done(..)))) {
+                session.closed().await;
+            }
+        });
+    }
+}
+
 impl ModHost {
     /// Whether the mod with this index handles WebSocket messages.
     fn handles_ws(&self, index: usize) -> bool {
@@ -1232,7 +1277,17 @@ impl ModHost {
                 .then(|| (header::RETRY_AFTER, HeaderValue::from_static("1")));
             WsOpen::Refused(status_response(status, &req, false, retry))
         };
-        match module.event(&session, Call::WsOpen, Bytes::new()).await {
+        let mut opening = Opening {
+            event: Some(tokio::spawn({
+                let session = session.clone();
+                async move {
+                    let module = Arc::clone(&session.module);
+                    module.event(&session, Call::WsOpen, Bytes::new()).await
+                }
+            })),
+            session: session.clone(),
+        };
+        match opening.outcome().await {
             Ok(Outcome::Done(draft, held)) => {
                 // The handshake headers belong to the kernel, except the
                 // choice of a subprotocol

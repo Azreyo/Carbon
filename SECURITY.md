@@ -145,6 +145,11 @@ set. The values are compiled in (`kernel/src/http.rs`).
   messages therefore cannot use more memory than that limit.
 - A subprotocol chosen by a mod is confirmed only if the client offered it.
 - Idle connections are pinged every 30 seconds and closed when pings stay unanswered.
+- Pings and pongs from a client count for its rate limit, and a pong is sent before more is
+  read, so answers to a flood of pings cannot pile up in memory.
+- The frame buffers of a connection keep the size of the largest message and reply it has seen
+  and are outside `mod_buffer_limit`. Lower `mod_max_body` and `mod_max_response` for a mod whose
+  connections are many and whose messages are small.
 
 ### Reverse proxy
 

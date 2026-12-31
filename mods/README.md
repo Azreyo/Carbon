@@ -288,7 +288,8 @@ connection with code 1009.
 A message from the client is kernel memory while it arrives. More than 16 KiB of
 an unfinished message is paid from `mod_buffer_limit`, like a request body, and
 a message has 30 seconds from its first byte to its last. Each message counts
-as one request for the client's rate limit.
+as one request for the client's rate limit, and so does each ping or pong the
+client sends.
 
 **Any free instance takes an event.** An instance does not belong to a
 connection, and two events of one connection may run in different instances.

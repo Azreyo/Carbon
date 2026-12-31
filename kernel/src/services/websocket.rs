@@ -54,6 +54,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// tungstenite allocates this for every session up front.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
+/// Room in the write buffer beyond the largest reply: what tungstenite keeps
+/// before it writes (128 KiB) and the frames the transport adds by itself.
+const WRITE_BUFFER_SPARE: usize = 256 * 1024;
 
 const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
@@ -275,6 +278,36 @@ impl App {
         }
     }
 
+    /// The most the application answers one event with.
+    fn max_reply(&self) -> usize {
+        match self {
+            App::Mod { session, .. } => session.max_reply(),
+            #[cfg(test)]
+            App::Echo => MAX_MESSAGE_SIZE,
+        }
+    }
+
+    /// A ping or pong arrived. It costs little, but a client can send them
+    /// without end, so each counts for the client's rate limit like a
+    /// message. `Err` is the code to close the connection with.
+    fn on_control(&self) -> Result<(), u16> {
+        match self {
+            App::Mod { session, kernel } => {
+                if kernel.rate_limiter.check(session.client()) {
+                    return Ok(());
+                }
+                log_warn!(
+                    Category::Security,
+                    "{} WebSocket pings over the rate limit, connection closed",
+                    session.client()
+                );
+                Err(CLOSE_POLICY)
+            }
+            #[cfg(test)]
+            App::Echo => Ok(()),
+        }
+    }
+
     /// Whose buffer budget pays for a message while it arrives.
     fn budget(&self) -> Option<(Arc<Buffers>, IpAddr)> {
         match self {
@@ -340,7 +373,9 @@ where
         .read_buffer_size(READ_BUFFER_SIZE)
         // A message the application would refuse is not collected either
         .max_frame_size(Some(app.max_message().min(MAX_FRAME_PAYLOAD)))
-        .max_message_size(Some(app.max_message()));
+        .max_message_size(Some(app.max_message()))
+        // Without a limit, what the peer does not take piles up here
+        .max_write_buffer_size(app.max_reply().saturating_add(WRITE_BUFFER_SPARE));
     let mut ws = WebSocketStream::from_raw_socket(
         SessionIo::new(io, app.budget()),
         Role::Server,
@@ -464,11 +499,21 @@ where
                 let code = frame.map_or(CLOSE_NO_STATUS, |frame| frame.code.into());
                 return plain(End::PeerClosed(code));
             }
-            // tungstenite answers a ping itself, before it reads on. A control
-            // frame may come in the middle of a message, which stays unfinished.
+            // A control frame may come in the middle of a message, which
+            // stays unfinished.
             tungstenite::Message::Ping(payload) | tungstenite::Message::Pong(payload) => {
                 let frame = CONTROL_FRAME_HEAD + payload.len();
                 ws.get_mut().unfinished.took(frame);
+                if let Err(code) = app.on_control() {
+                    return plain(End::Close(code));
+                }
+                // tungstenite has the pong ready and sends it when it reads
+                // on, if the peer takes it; if not, it keeps the pong and
+                // reads on all the same. The pong goes out first: a peer
+                // that sends pings and takes no pongs is not read from.
+                if ws.flush().await.is_err() {
+                    return plain(End::Gone);
+                }
                 continue;
             }
             tungstenite::Message::Frame(_) => continue,
@@ -1184,6 +1229,38 @@ mod tests {
         }
         client.send(&masked(TEXT, b"hello")).await;
         assert_eq!(client.frame().await, (TEXT, b"hello".to_vec()));
+    }
+
+    /// Every ping is answered, and the answers of a peer that reads nothing
+    /// pile up. The server must not read pings faster than pongs go out.
+    #[tokio::test(start_paused = true)]
+    async fn pings_are_not_read_while_pongs_wait() {
+        const FLOOD: usize = 100_000;
+        let Client {
+            mut io,
+            stop,
+            mut session,
+        } = connect(1024);
+        let ping = masked(PING, &[7; 100]);
+        let started = Instant::now();
+        let mut sent = 0;
+        let end = {
+            let flood = async {
+                while sent < FLOOD && io.write_all(&ping).await.is_ok() {
+                    sent += 1;
+                }
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                end = &mut session => end.unwrap(),
+                () = flood => unreachable!(),
+            }
+        };
+        drop(stop);
+        // What fits the stream's buffers and one read, not the whole flood
+        assert!(sent < 1000, "{sent} pings were read");
+        assert_eq!(end, End::Gone);
+        assert_eq!(started.elapsed(), SEND_TIMEOUT);
     }
 
     #[tokio::test(start_paused = true)]

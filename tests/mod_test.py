@@ -935,6 +935,38 @@ def test_ws_limits():
               b.status == 101 and b.ask("x") == (1, "x"))
         b.close()
 
+        # A ping costs less than a message, but a client can send them
+        # without end, and every one is answered
+        a = WS("/wsecho")
+        ponged = 0
+        a.send(b"p", opcode=9)
+        end = a.recv()
+        while end == (10, b"p") and ponged < limit + 100:
+            ponged += 1
+            a.send(b"p", opcode=9)
+            end = a.recv()
+        check(f"ws: pings count for the rate limit too: the flood is cut off",
+              end == ("close", 1008, "") and limit - 5 <= ponged <= limit, f"{ponged} answered, {end}")
+        a.close()
+
+    # A client that goes away while the mod is still deciding about its
+    # connection: the mod accepts, and has to be told that the connection ended
+    if ARGS.log:
+        told = False
+        for attempt in range(8):
+            s = socket.create_connection((HOST, PORT), timeout=TIMEOUT, source_address=next_source())
+            key = base64.b64encode(os.urandom(16)).decode()
+            s.sendall((f"GET /ws/gone{attempt}?slow HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"
+                       f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                       f"Sec-WebSocket-Version: 13\r\n\r\n").encode())
+            time.sleep(0.005)
+            s.close()
+            time.sleep(0.5)
+            if log_has("[ws] says: connection ", f"on /ws/gone{attempt} ended"):
+                told = True
+                break
+        check("ws: a mod that accepted a connection the client had left is told it ended", told)
+
     # The handshake
     host = f"{HOST}:{PORT}"
     a = WS("/wsecho", f"Origin: https://{host}\r\n")
