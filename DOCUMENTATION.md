@@ -830,10 +830,21 @@ With `off`, an error that stops the server from starting is still written to sta
 Categories: `GENERAL`, `SECURITY`, `NETWORK`, `HTTP`, `SSL`, `WEBSOCKET`, `CACHE`, `PERF`, `MOD`.
 
 Each request that reaches the request handler is logged at INFO as
-`<client> "<method> <target>" <status>`.
+`<client> "<method> <target>" <status>`. The exception is a client over the rate limit: its first
+refused request is logged, with a warning that names the client, and its further refused requests
+in that window are not.
 
-Control characters in messages are escaped, and a message is cut at 4095 bytes. A line that a mod
+Control characters in messages are escaped, and so are characters that change the direction of
+text or are not shown (direction marks and overrides, zero-width characters). A message is cut at
+4095 bytes. A line that a mod
 writes starts with `[<name>] says:`.
+
+The log file is created readable by its owner and group only (mode 640, its directory 750). A
+file or directory that exists keeps its mode.
+
+A line is written to the console and the file before the request goes on, one line at a time for
+the whole server. Output that is not taken (a console that is paused, a pipe nobody reads) makes
+the server wait.
 
 The file is rotated when it reaches 100 MiB (`MAX_FILE_SIZE`). Five backups are kept
 (`MAX_BACKUPS`), `server.log.1` being the newest. If the file cannot be opened, the server logs to

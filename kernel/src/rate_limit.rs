@@ -40,6 +40,20 @@ struct Entry {
     ip: IpAddr,
     start: Instant,
     count: u32,
+    /// A request of this window was refused already.
+    refused: bool,
+}
+
+/// What the limit says about one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Allowed,
+    /// Over the limit. `first`: the first refusal in this client's window,
+    /// the one worth a line in the log; a client that goes on would
+    /// otherwise write as many lines as it sends requests.
+    Refused {
+        first: bool,
+    },
 }
 
 /// Bounded table of request counters, one per client address.
@@ -81,7 +95,16 @@ impl RateLimiter {
         self.check_at(ip, Instant::now())
     }
 
+    /// Like `check`, and says whether a refusal is the client's first.
+    pub fn admit(&self, ip: IpAddr) -> Verdict {
+        self.admit_at(ip, Instant::now())
+    }
+
     fn check_at(&self, ip: IpAddr, now: Instant) -> bool {
+        self.admit_at(ip, now) == Verdict::Allowed
+    }
+
+    fn admit_at(&self, ip: IpAddr, now: Instant) -> Verdict {
         let ip = client_key(ip);
         let hash = self.hasher.hash_one(ip) as usize;
         let mut slots = self.shards[hash % SHARDS]
@@ -109,11 +132,13 @@ impl RateLimiter {
                     free = Some(index);
                 }
                 Some(e) if e.ip == ip => {
-                    let allowed = e.count < self.limit;
-                    if allowed {
+                    if e.count < self.limit {
                         e.count += 1;
+                        return Verdict::Allowed;
                     }
-                    return allowed;
+                    let first = !e.refused;
+                    e.refused = true;
+                    return Verdict::Refused { first };
                 }
                 Some(e) => {
                     if least.is_none_or(|(_, count, start)| (e.count, e.start) < (count, start)) {
@@ -129,9 +154,10 @@ impl RateLimiter {
                 ip,
                 start: now,
                 count: 1,
+                refused: false,
             });
         }
-        true
+        Verdict::Allowed
     }
 }
 
@@ -239,6 +265,31 @@ mod tests {
         let mapped = IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped());
         assert!(limiter.check_at(mapped, now));
         assert!(!limiter.check_at(v4(0x0a00_0001), now));
+    }
+
+    #[test]
+    fn the_first_refusal_of_a_window_is_marked() {
+        let limiter = RateLimiter::with_limit(1);
+        let now = Instant::now();
+        assert_eq!(limiter.admit_at(v4(1), now), Verdict::Allowed);
+        assert_eq!(
+            limiter.admit_at(v4(1), now),
+            Verdict::Refused { first: true }
+        );
+        assert_eq!(
+            limiter.admit_at(v4(1), now),
+            Verdict::Refused { first: false }
+        );
+        assert_eq!(
+            limiter.admit_at(v4(1), now),
+            Verdict::Refused { first: false }
+        );
+        // A new window, a new first refusal
+        assert_eq!(limiter.admit_at(v4(1), now + WINDOW), Verdict::Allowed);
+        assert_eq!(
+            limiter.admit_at(v4(1), now + WINDOW),
+            Verdict::Refused { first: true }
+        );
     }
 
     #[test]

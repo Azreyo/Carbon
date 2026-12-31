@@ -226,7 +226,9 @@ A mod **can**, for the requests routed to it:
 - **Protect the key and the web root.** Make the private key readable only by the server's user
   and the web root not writable by it.
 - **Treat logs as sensitive.** Access lines contain the client address and the full request
-  target, including the query string.
+  target, including the query string. A new log file is readable by its owner and group only.
+- **Make sure the console output is taken.** Log lines are written one at a time while the
+  request waits; a pipe that nobody reads stops the server.
 - **Keep dependencies current** and rebuild after security updates to Wasmtime, rustls, hyper or
   aws-lc.
 

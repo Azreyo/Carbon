@@ -12,6 +12,7 @@ exit status is non-zero if any check failed.
 import argparse
 import base64
 import http.client
+import collections
 import itertools
 import os
 import socket
@@ -401,6 +402,42 @@ def test_poison():
     time.sleep(5.5)
     a = get("/trap", source=attacker)
     check("poison: after the pause the client is served again", a.status == 200, a)
+
+
+def test_rate_log():
+    """A client over the rate limit must not be able to fill the log: one
+    line for its window, however many requests it goes on to send."""
+    limit = None
+    for line in log_lines() if ARGS.log else []:
+        if "rate limit set to" in line:
+            limit = int(line.split("rate limit set to")[1].split()[0])
+    source = next_source()
+    if not limit or source is None:
+        return
+    statuses = collections.Counter()
+    conn = None
+    for _ in range(limit + 40):
+        try:
+            if conn is None:
+                conn = http.client.HTTPConnection(HOST, PORT, timeout=TIMEOUT, source_address=source)
+            conn.request("GET", "/site/data.txt?ratelog")
+            response = conn.getresponse()
+            response.read()
+            statuses[response.status] += 1
+            if response.status != 200:
+                conn.close()
+                conn = None
+        except (OSError, http.client.HTTPException):
+            statuses["error"] += 1
+            conn = None
+    if conn:
+        conn.close()
+    check("rate log: the requests over the limit are refused with 429",
+          statuses[200] == limit and statuses[429] == 40, dict(statuses))
+    lines = [line for line in log_lines() if source[0] in line and "ratelog" in line and " 429" in line]
+    notes = [line for line in log_lines() if source[0] in line and "is over the rate limit" in line]
+    check("rate log: 40 refused requests write one access line and one note",
+          len(lines) == 1 and len(notes) == 1, (len(lines), len(notes)))
 
 
 def test_buffers():
@@ -1199,7 +1236,7 @@ def main():
         start_slow_message()
     except Exception as error:
         check("start_slow_message ran to the end", False, repr(error))
-    for test in (test_threads, test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_poison, test_badret, test_spin,
+    for test in (test_threads, test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_poison, test_rate_log, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
         try:

@@ -4,6 +4,7 @@
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write as _};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -128,10 +129,20 @@ impl Logger {
         if self.file.is_some() {
             return Ok(());
         }
+        // The log holds client addresses and request paths, which can carry
+        // tokens: for the owner and the group, not for every user of the
+        // machine. An existing file or directory keeps the mode it has.
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o750)
+                .create(dir)?;
         }
-        let file = OpenOptions::new().append(true).create(true).open(path)?;
+        let file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o640)
+            .open(path)?;
         self.bytes = file.metadata().map_or(0, |m| m.len());
         self.file = Some(file);
         Ok(())
@@ -193,6 +204,20 @@ struct Message {
     full: bool,
 }
 
+/// Direction marks, embeddings, overrides and isolates, zero-width
+/// characters, the byte order mark, and tag characters.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
+}
+
 impl fmt::Write for Message {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for c in s.chars() {
@@ -209,6 +234,10 @@ impl fmt::Write for Message {
                 c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
                     write!(self.text, "\\u{{{:x}}}", u32::from(c))?
                 }
+                // Characters that change the direction text is shown in, or
+                // show as nothing: a request path could make a line read as
+                // something it does not say
+                c if is_invisible(c) => write!(self.text, "\\u{{{:x}}}", u32::from(c))?,
                 c => self.text.push(c),
             }
             if self.text.len() > MAX_MESSAGE {
@@ -461,6 +490,30 @@ mod tests {
             escaped("a\r\nb\tc\0\x1b[31m\x7f\u{85}\u{2028}é"),
             "a\\r\\nb\\tc\\x00\\x1b[31m\\x7f\\u{85}\\u{2028}é"
         );
+    }
+
+    #[test]
+    fn characters_that_hide_or_turn_text_are_escaped() {
+        // "evil" shown reversed after a right-to-left override, a zero-width
+        // space, a byte order mark, a tag character
+        assert_eq!(
+            escaped("a\u{202e}live\u{2069}\u{200b}\u{feff}\u{e0041}\u{061c}b"),
+            "a\\u{202e}live\\u{2069}\\u{200b}\\u{feff}\\u{e0041}\\u{61c}b"
+        );
+        // Ordinary text in any script is left alone
+        assert_eq!(escaped("čaj שלום 日本"), "čaj שלום 日本");
+    }
+
+    #[test]
+    fn a_new_log_file_is_not_for_everyone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("mode");
+        let path = dir.0.join("logs/server.log");
+        let logger = file_logger(&path, 1 << 20, 1);
+        write_to(&logger, Level::Info, Category::General, format_args!("x"));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path) & 0o137, 0, "{:o}", mode(&path));
+        assert_eq!(mode(path.parent().unwrap()) & 0o027, 0);
     }
 
     #[test]

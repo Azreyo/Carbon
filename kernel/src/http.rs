@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, watch};
 use crate::config::Config;
 use crate::logging::Category;
 use crate::mods::host::ModHost;
-use crate::rate_limit::RateLimiter;
+use crate::rate_limit::{RateLimiter, Verdict, WINDOW};
 use crate::route::{RouteTable, Target};
 use crate::services::proxy::Proxy;
 use crate::services::static_files::{StaticFiles, sanitize_url};
@@ -508,6 +508,27 @@ pub async fn handle(
     };
     let upgrade = ws_target.is_some();
 
+    // A client over its limit gets one line in the log for its window, not
+    // one for every request it goes on to send
+    let unlogged = AtomicBool::new(false);
+    let over_limit = || match kernel.rate_limiter.admit(client) {
+        Verdict::Allowed => false,
+        Verdict::Refused { first } => {
+            if first {
+                log_warn!(
+                    Category::Security,
+                    "{} is over the rate limit of {} requests in {} s: refused until its window \
+                     ends, without further lines here",
+                    client,
+                    kernel.rate_limiter.limit(),
+                    WINDOW.as_secs()
+                );
+            }
+            unlogged.store(!first, Ordering::Relaxed);
+            true
+        }
+    };
+
     // Checks every kind of request has to pass. A refused request may carry a
     // body nobody reads, so those answers close the connection.
     let refused = {
@@ -516,7 +537,7 @@ pub async fn handle(
             None
         } else if needs_tls {
             Some(https_redirect(&kernel.config, &req, false))
-        } else if !kernel.rate_limiter.check(client) {
+        } else if over_limit() {
             Some(too_many_requests(&req))
         } else if upgrade && !websocket::origin_allowed(request.headers(), conn.tls) {
             log_warn!(
@@ -561,7 +582,7 @@ pub async fn handle(
                 status_response(StatusCode::BAD_REQUEST, &req, false, None)
             } else if needs_tls {
                 https_redirect(&kernel.config, &req, keep_alive)
-            } else if !kernel.rate_limiter.check(client) {
+            } else if over_limit() {
                 too_many_requests(&req)
             } else {
                 let response = kernel.static_files.serve(&req).await;
@@ -578,14 +599,16 @@ pub async fn handle(
         }
     };
 
-    log_info!(
-        Category::Http,
-        "{} \"{} {}\" {}",
-        client,
-        method,
-        uri,
-        response.status().as_u16()
-    );
+    if !unlogged.load(Ordering::Relaxed) {
+        log_info!(
+            Category::Http,
+            "{} \"{} {}\" {}",
+            client,
+            method,
+            uri,
+            response.status().as_u16()
+        );
+    }
 
     // hyper answers in the response's version. Left at 1.1 for an HTTP/1.0
     // client that asked for keep-alive, it adds "keep-alive" to our
