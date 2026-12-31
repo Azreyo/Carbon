@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -21,11 +21,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::Sleep;
+use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::Config;
-use crate::http::{self, Conn, Kernel};
+use crate::http::{self, Conn, Kernel, STREAM, StreamClock};
 use crate::logging::Category;
 use crate::{log_debug, log_info, log_warn};
 
@@ -35,9 +35,26 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Time allowed for the peer to take data that is waiting to be sent.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// What the peer has to take in every `SEND_TIMEOUT` while data is waiting.
+/// A peer that reads a few bytes now and then is as stuck as one that reads
+/// nothing, and holds the response just as long.
+const MIN_SEND_BYTES: usize = 16 * 1024;
+/// A pause this long between two writes means the server had nothing to
+/// send in between: the peer was not what held the data up.
+const SEND_PAUSE: Duration = Duration::from_secs(1);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// An HTTP/2 connection with no stream open for this long gets GOAWAY.
 const HTTP2_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time an HTTP/2 client has to take the next piece (`http::STREAM_PIECE`)
+/// of a response on one stream. Longer than `SEND_TIMEOUT`, because the
+/// streams of a connection share its bandwidth.
+const HTTP2_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+/// Response data HTTP/2 keeps ready per stream beyond what the client's
+/// window allows to send.
+const HTTP2_SEND_BUFFER: usize = 64 * 1024;
+/// A connection that was told to close and has no request in flight is
+/// dropped after this long, whether the peer agreed or not.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long shutdown waits for responses in flight.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -313,15 +330,12 @@ async fn serve_http1<S>(
         .max_buf_size(MAX_HEADER_BYTES);
     let connection = builder.serve_connection(io, service).with_upgrades();
     // Before the first request only the header timeout applies
-    drive(
-        connection,
-        |c| c.graceful_shutdown(),
-        &conn,
-        stopped,
-        KEEP_ALIVE_TIMEOUT,
-        true,
-    )
-    .await;
+    let idle = Idle {
+        first: None,
+        limit: KEEP_ALIVE_TIMEOUT,
+        bytes_count: true,
+    };
+    drive(connection, |c| c.graceful_shutdown(), &conn, stopped, idle).await;
 }
 
 async fn serve_http2<S>(
@@ -337,138 +351,267 @@ async fn serve_http2<S>(
         let conn = Arc::clone(&conn);
         move |request| http::handle(Arc::clone(&kernel), Arc::clone(&conn), request)
     });
-    let mut builder = http2::Builder::new(TokioExecutor::new());
+    let mut builder = http2::Builder::new(StreamExecutor);
     builder
         .timer(TokioTimer::new())
         .max_concurrent_streams(HTTP2_MAX_STREAMS)
-        .max_header_list_size(MAX_HEADER_BYTES as u32);
+        .max_header_list_size(MAX_HEADER_BYTES as u32)
+        .max_send_buf_size(HTTP2_SEND_BUFFER);
     let connection = builder.serve_connection(io, service);
-    drive(
-        connection,
-        |c| c.graceful_shutdown(),
-        &conn,
-        stopped,
-        HTTP2_IDLE_TIMEOUT,
-        false,
-    )
-    .await;
+    // The TLS handshake is done: the time for the first request starts now.
+    // PING and other frames that belong to no request do not count as use.
+    conn.mark_quiet();
+    let idle = Idle {
+        first: Some(REQUEST_HEADER_TIMEOUT),
+        limit: HTTP2_IDLE_TIMEOUT,
+        bytes_count: false,
+    };
+    drive(connection, |c| c.graceful_shutdown(), &conn, stopped, idle).await;
 }
 
-/// Runs a connection to its end. When it has been idle for `idle_limit` or
-/// the server is stopping, it is told to finish what is in flight and close.
+/// Runs the task of every HTTP/2 stream under a watch on its response body.
+#[derive(Clone)]
+struct StreamExecutor;
+
+impl<F> hyper::rt::Executor<F> for StreamExecutor
+where
+    F: Future + Send + 'static,
+{
+    fn execute(&self, future: F) {
+        tokio::spawn(Watched {
+            future: Some(Box::pin(future)),
+            clock: Arc::new(StreamClock::default()),
+            timer: None,
+        });
+    }
+}
+
+/// The task of one HTTP/2 stream: the request's service, then the transfer
+/// of the response body. It ends the stream when the client has not taken a
+/// piece of the body within `HTTP2_STREAM_TIMEOUT`. Dropping the task resets
+/// the stream and frees what the response holds.
+struct Watched<F> {
+    future: Option<Pin<Box<F>>>,
+    clock: Arc<StreamClock>,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl<F: Future> Future for Watched<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        let Some(future) = this.future.as_mut() else {
+            return Poll::Ready(());
+        };
+        let polled = STREAM.sync_scope(Arc::clone(&this.clock), || future.as_mut().poll(cx));
+        if polled.is_ready() {
+            this.future = None;
+            return Poll::Ready(());
+        }
+        let Some(since) = this.clock.waiting_since() else {
+            this.timer = None;
+            return Poll::Pending;
+        };
+        let deadline = since + HTTP2_STREAM_TIMEOUT;
+        let timer = match &mut this.timer {
+            Some(timer) => {
+                if timer.deadline() != deadline {
+                    timer.as_mut().reset(deadline);
+                }
+                timer
+            }
+            none => none.insert(Box::pin(tokio::time::sleep_until(deadline))),
+        };
+        if timer.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        log_debug!(
+            Category::Network,
+            "HTTP/2 stream reset: the client did not take the response"
+        );
+        this.future = None;
+        this.timer = None;
+        Poll::Ready(())
+    }
+}
+
+/// When a connection counts as unused.
+struct Idle {
+    /// Time allowed for the first request. `None`: something else limits it.
+    first: Option<Duration>,
+    /// Time allowed between requests.
+    limit: Duration,
+    /// Whether bytes moving on the connection count as use. Not on HTTP/2,
+    /// where a client can send frames for ever without asking for anything.
+    bytes_count: bool,
+}
+
+/// Runs a connection to its end. When it has been idle or the server is
+/// stopping, it is told to finish what is in flight and close. From then on
+/// it has `CLOSE_TIMEOUT` without a request in flight to do so: a peer that
+/// does not answer (HTTP/2 waits for the answer to a PING before it closes)
+/// does not keep its place among `max_connections`.
 async fn drive<C>(
     connection: C,
     finish: fn(Pin<&mut C>),
     conn: &Conn,
     mut stopped: watch::Receiver<bool>,
-    idle_limit: Duration,
-    idle_after_first_request: bool,
+    idle: Idle,
 ) where
     C: Future<Output = hyper::Result<()>>,
 {
     let mut connection = pin!(connection);
-    let mut idle = pin!(idle_for(conn, idle_limit, idle_after_first_request));
-    let mut closing = false;
-    loop {
-        tokio::select! {
-            result = connection.as_mut() => {
-                if let Err(err) = result {
-                    log_debug!(Category::Network, "connection from {} ended: {err}", conn.ip);
-                }
-                return;
-            }
-            _ = &mut idle, if !closing => {
-                closing = true;
-                finish(connection.as_mut());
-            }
-            _ = stopped.changed(), if !closing => {
-                closing = true;
-                finish(connection.as_mut());
-            }
+    let ended = |result: hyper::Result<()>| {
+        if let Err(err) = result {
+            log_debug!(
+                Category::Network,
+                "connection from {} ended: {err}",
+                conn.ip
+            );
+        }
+    };
+    tokio::select! {
+        result = connection.as_mut() => return ended(result),
+        _ = idle_for(conn, &idle) => {}
+        _ = stopped.changed() => {}
+    }
+    finish(connection.as_mut());
+    tokio::select! {
+        result = connection.as_mut() => ended(result),
+        _ = quiet_for(conn, CLOSE_TIMEOUT) => {
+            log_debug!(Category::Network, "connection from {} did not close in time", conn.ip);
         }
     }
 }
 
-/// Resolves once the connection has had no request in flight and no bytes
-/// moving for `limit`.
-async fn idle_for(conn: &Conn, limit: Duration, after_first_request: bool) {
+/// Resolves once the connection has been unused for as long as `idle` allows.
+async fn idle_for(conn: &Conn, idle: &Idle) {
     loop {
-        let quiet = conn.active.load(Ordering::Relaxed) == 0
-            && (!after_first_request || conn.requests.load(Ordering::Relaxed) > 0);
-        let idle = Duration::from_millis(conn.idle_ms());
-        if quiet && idle >= limit {
-            return;
-        }
-        // A busy connection is looked at again soon, so the limit is not overshot by much
-        let wait = if quiet {
-            limit - idle
-        } else {
-            limit.min(Duration::from_secs(1))
+        let first = conn.requests.load(Ordering::Relaxed) == 0;
+        let limit = if first { idle.first } else { Some(idle.limit) };
+        let unused = match conn.quiet_for() {
+            Some(_) if idle.bytes_count => Some(Duration::from_millis(conn.idle_ms())),
+            quiet => quiet,
+        };
+        // A connection in use is looked at again soon, so the limit is not overshot by much
+        let wait = match (limit, unused) {
+            (Some(limit), Some(unused)) if unused >= limit => return,
+            (Some(limit), Some(unused)) => limit - unused,
+            _ => idle.limit.min(Duration::from_secs(1)),
+        };
+        tokio::time::sleep(wait.max(Duration::from_millis(20))).await;
+    }
+}
+
+/// Resolves once no request has been in flight for `limit`, counted from now.
+async fn quiet_for(conn: &Conn, limit: Duration) {
+    let began = Instant::now();
+    loop {
+        let wait = match conn.quiet_for() {
+            Some(quiet) => {
+                let quiet = quiet.min(began.elapsed());
+                if quiet >= limit {
+                    return;
+                }
+                limit - quiet
+            }
+            None => limit.min(Duration::from_secs(1)),
         };
         tokio::time::sleep(wait.max(Duration::from_millis(20))).await;
     }
 }
 
 /// A stream that records activity for the idle timeout and fails a write
-/// the peer does not take within `SEND_TIMEOUT`.
+/// the peer does not take fast enough: at least `MIN_SEND_BYTES` in every
+/// `SEND_TIMEOUT` while data is waiting for it.
 struct TimedIo<S> {
     inner: S,
     conn: Arc<Conn>,
-    stalled: Option<Pin<Box<Sleep>>>,
+    /// Set while the peer holds data up.
+    slow: Option<Slow>,
     /// Bytes already taken from the stream, handed out before reading on.
     prefix: Vec<u8>,
     prefix_pos: usize,
 }
 
+/// A period in which the peer did not take everything it was offered.
+struct Slow {
+    /// When the period is judged.
+    timer: Pin<Box<Sleep>>,
+    /// What the peer took in it.
+    bytes: usize,
+    /// When the peer last took all it was offered. If the next write follows
+    /// at once, the data was waiting for the peer all along.
+    caught_up: Option<Instant>,
+}
+
 impl<S> TimedIo<S> {
     fn new(inner: S, conn: Arc<Conn>) -> Self {
-        TimedIo {
-            inner,
-            conn,
-            stalled: None,
-            prefix: Vec::new(),
-            prefix_pos: 0,
-        }
+        Self::with_prefix(inner, conn, Vec::new())
     }
 
     fn with_prefix(inner: S, conn: Arc<Conn>, prefix: Vec<u8>) -> Self {
         TimedIo {
             inner,
             conn,
-            stalled: None,
+            slow: None,
             prefix,
             prefix_pos: 0,
         }
     }
 
-    /// Handles the result of a write or flush. `wrote` says whether bytes
-    /// went out: only that counts as activity, a flush with nothing to send
-    /// must not restart the idle timeout.
+    /// Called before every write: ends the slow period if the server paused
+    /// by itself since the peer caught up.
+    fn before_write(&mut self) {
+        if let Some(slow) = &mut self.slow {
+            match slow.caught_up.take() {
+                Some(at) if at.elapsed() >= SEND_PAUSE => self.slow = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Handles the result of a write or flush. `wrote` is the number of
+    /// bytes that went out: only that counts as activity, a flush with
+    /// nothing to send must not restart the idle timeout. `all` says whether
+    /// the peer took everything it was offered.
     fn written<T>(
         &mut self,
         cx: &mut Context<'_>,
         result: Poll<io::Result<T>>,
-        wrote: bool,
+        wrote: usize,
+        all: bool,
     ) -> Poll<io::Result<T>> {
         match result {
             Poll::Ready(result) => {
-                self.stalled = None;
-                if wrote {
+                if wrote > 0 {
                     self.conn.touch();
+                }
+                if let Some(slow) = &mut self.slow {
+                    slow.bytes = slow.bytes.saturating_add(wrote);
+                    if all && slow.caught_up.is_none() {
+                        slow.caught_up = Some(Instant::now());
+                    }
                 }
                 Poll::Ready(result)
             }
             Poll::Pending => {
-                let stalled = self
-                    .stalled
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(SEND_TIMEOUT)));
-                match stalled.as_mut().poll(cx) {
-                    Poll::Ready(()) => {
-                        self.stalled = None;
-                        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+                let slow = self.slow.get_or_insert_with(|| Slow {
+                    timer: Box::pin(tokio::time::sleep(SEND_TIMEOUT)),
+                    bytes: 0,
+                    caught_up: None,
+                });
+                slow.caught_up = None;
+                while slow.timer.as_mut().poll(cx).is_ready() {
+                    if slow.bytes < MIN_SEND_BYTES {
+                        self.slow = None;
+                        return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
                     }
-                    Poll::Pending => Poll::Pending,
+                    slow.bytes = 0;
+                    slow.timer.as_mut().reset(Instant::now() + SEND_TIMEOUT);
                 }
+                Poll::Pending
             }
         }
     }
@@ -506,9 +649,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.before_write();
         let result = Pin::new(&mut self.inner).poll_write(cx, data);
-        let wrote = matches!(result, Poll::Ready(Ok(n)) if n > 0);
-        self.written(cx, result, wrote)
+        let wrote = match result {
+            Poll::Ready(Ok(n)) => n,
+            _ => 0,
+        };
+        self.written(cx, result, wrote, wrote == data.len())
     }
 
     fn poll_write_vectored(
@@ -516,9 +663,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.before_write();
         let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        let wrote = matches!(result, Poll::Ready(Ok(n)) if n > 0);
-        self.written(cx, result, wrote)
+        let wrote = match result {
+            Poll::Ready(Ok(n)) => n,
+            _ => 0,
+        };
+        let offered: usize = bufs.iter().map(|buf| buf.len()).sum();
+        self.written(cx, result, wrote, wrote == offered)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -527,10 +679,203 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedIo<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.inner).poll_flush(cx);
-        self.written(cx, result, false)
+        let all = matches!(result, Poll::Ready(Ok(())));
+        self.written(cx, result, 0, all)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer that takes `burst` bytes at once and `rate` bytes a second
+    /// after that, or one that makes every write wait for `hiccup` first.
+    struct Peer {
+        burst: usize,
+        rate: usize,
+        hiccup: Option<Duration>,
+        start: Instant,
+        taken: usize,
+        wait: Option<Pin<Box<Sleep>>>,
+    }
+
+    impl Peer {
+        fn new(burst: usize, rate: usize) -> Self {
+            Peer {
+                burst,
+                rate,
+                hiccup: None,
+                start: Instant::now(),
+                taken: 0,
+                wait: None,
+            }
+        }
+    }
+
+    impl AsyncWrite for Peer {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = &mut *self;
+            if let Some(hiccup) = this.hiccup {
+                let wait = this
+                    .wait
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(hiccup)));
+                if wait.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.wait = None;
+                return Poll::Ready(Ok(data.len()));
+            }
+            let earned = this.start.elapsed().as_millis() as usize * this.rate / 1000;
+            let room = (this.burst + earned).saturating_sub(this.taken);
+            if room == 0 {
+                // A peer that takes nothing never wakes the writer
+                if this.rate > 0 {
+                    let mut wait = Box::pin(tokio::time::sleep(Duration::from_millis(100)));
+                    let _ = wait.as_mut().poll(cx);
+                    this.wait = Some(wait);
+                }
+                return Poll::Pending;
+            }
+            let n = room.min(data.len());
+            this.taken += n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn timed(peer: Peer) -> TimedIo<Peer> {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let conn = Conn::new(IpAddr::V4(Ipv4Addr::LOCALHOST), false, permit);
+        TimedIo::new(peer, Arc::new(conn))
+    }
+
+    /// Writes `bytes` in chunks the way a response body is written. Returns
+    /// the outcome and the seconds it took.
+    async fn send(io: &mut TimedIo<Peer>, bytes: usize) -> (io::Result<()>, u64) {
+        let start = Instant::now();
+        let chunk = vec![0u8; 8 * 1024];
+        let mut left = bytes;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            if let Err(err) = io.write_all(&chunk[..n]).await {
+                return (Err(err), start.elapsed().as_secs());
+            }
+            left -= n;
+        }
+        (Ok(()), start.elapsed().as_secs())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_nothing_is_cut_after_the_send_timeout() {
+        let mut io = timed(Peer::new(0, 0));
+        let (result, seconds) = send(&mut io, 1024).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(seconds, SEND_TIMEOUT.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_takes_a_few_bytes_now_and_then_is_cut_too() {
+        // 100 bytes a second is progress in every second, and 3000 bytes in
+        // a send timeout
+        let mut io = timed(Peer::new(0, 100));
+        let (result, seconds) = send(&mut io, 1024 * 1024).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(seconds, SEND_TIMEOUT.as_secs());
+
+        // What it took at first does not pay for the time after
+        let mut io = timed(Peer::new(512 * 1024, 100));
+        let (result, seconds) = send(&mut io, 1024 * 1024).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(seconds, SEND_TIMEOUT.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_peer_that_keeps_taking_data_is_served() {
+        // 2 KiB a second: 60 KiB in a send timeout
+        let mut io = timed(Peer::new(0, 2048));
+        let (result, seconds) = send(&mut io, 400 * 1024).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(seconds >= 199, "{seconds}");
+
+        // Just above the minimum
+        let rate = MIN_SEND_BYTES / SEND_TIMEOUT.as_secs() as usize + 64;
+        let mut io = timed(Peer::new(0, rate));
+        let (result, _) = send(&mut io, 100 * 1024).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pauses_of_the_server_are_not_held_against_the_peer() {
+        // Every write waits a moment for the peer and then goes out whole.
+        // Little is sent, with long pauses in between: the peer is not slow.
+        let mut peer = Peer::new(0, 0);
+        peer.hiccup = Some(Duration::from_millis(200));
+        let mut io = timed(peer);
+        for _ in 0..6 {
+            let (result, _) = send(&mut io, 100).await;
+            assert!(result.is_ok(), "{result:?}");
+            tokio::time::sleep(SEND_TIMEOUT + Duration::from_secs(10)).await;
+        }
+        assert!(
+            io.slow.is_none()
+                || io
+                    .slow
+                    .as_ref()
+                    .is_some_and(|slow| slow.caught_up.is_some())
+        );
+    }
+
+    /// `Conn` counts real time, so this test does too.
+    #[tokio::test]
+    async fn a_connection_is_unused_by_its_own_rule() {
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let conn = Conn::new(IpAddr::V4(Ipv4Addr::LOCALHOST), true, permit);
+        // HTTP/2: bytes that move do not count, and the first request has its own limit
+        let idle = Idle {
+            first: Some(Duration::from_millis(300)),
+            limit: Duration::from_secs(30),
+            bytes_count: false,
+        };
+        conn.mark_quiet();
+        let start = Instant::now();
+        let toucher = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                conn.touch();
+            }
+        };
+        tokio::select! {
+            () = idle_for(&conn, &idle) => {}
+            () = toucher => unreachable!(),
+        }
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_secs(2),
+            "{took:?}"
+        );
+
+        // HTTP/1.x: nothing but the header timeout limits the first request
+        let idle = Idle {
+            first: None,
+            limit: Duration::from_millis(100),
+            bytes_count: true,
+        };
+        let waited = tokio::time::timeout(Duration::from_millis(600), idle_for(&conn, &idle)).await;
+        assert!(waited.is_err());
     }
 }

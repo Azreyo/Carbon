@@ -468,8 +468,17 @@ The server offers `h2` through ALPN if `enable_http2` is set, and always offers 
 is available over TLS only.
 
 HTTP/2 requests follow the same order of checks and use the same services as HTTP/1.1. A
-connection allows 100 concurrent streams and a header list of 16 KiB. A connection with no request
-in flight and no traffic for 30 seconds is closed with `GOAWAY`.
+connection allows 100 concurrent streams and a header list of 16 KiB.
+
+An HTTP/2 connection is in use while a request is in flight. Frames that belong to no request
+(`PING`, `SETTINGS`, `WINDOW_UPDATE`) do not count. A connection gets `GOAWAY` when its first
+request has not arrived after 10 seconds, or when no request has been in flight for 30 seconds.
+From then on it has 10 seconds without a request in flight to close, and is dropped after that
+whether the client answered or not.
+
+A response is handed to an HTTP/2 stream in pieces of 16 KiB, and at most 64 KiB of it wait in the
+stream beyond what the client's window lets through. A stream whose client does not take the next
+piece within 60 seconds is reset. The other streams of the connection go on.
 
 WebSocket needs an HTTP/1.1 connection.
 
@@ -802,7 +811,12 @@ the console and tries again on later lines.
 | Requests per HTTP/1.x connection | 100 | `MAX_KEEP_ALIVE_REQUESTS` |
 | TLS handshake | 10 s | `TLS_HANDSHAKE_TIMEOUT` |
 | Client not taking data | 30 s | `SEND_TIMEOUT` |
-| Idle HTTP/2 connection | 30 s | `HTTP2_IDLE_TIMEOUT` |
+| Least a client must take while data waits for it | 16 KiB in 30 s | `MIN_SEND_BYTES` |
+| First request on an HTTP/2 connection | 10 s | `REQUEST_HEADER_TIMEOUT` |
+| HTTP/2 connection without a request in flight | 30 s | `HTTP2_IDLE_TIMEOUT` |
+| HTTP/2 stream whose client takes no data | 60 s | `HTTP2_STREAM_TIMEOUT` |
+| Response data waiting in an HTTP/2 stream | 64 KiB | `HTTP2_SEND_BUFFER` |
+| Connection told to close, no request in flight | 10 s | `CLOSE_TIMEOUT` |
 | Concurrent HTTP/2 streams | 100 | `HTTP2_MAX_STREAMS` |
 | Header buffer (HTTP/1.x), header list (HTTP/2) | 16 KiB | `MAX_HEADER_BYTES` |
 | First request line examined | 8 KiB | `MAX_FIRST_LINE` |
@@ -902,6 +916,7 @@ process and checks what it can still do.
 | `tests/mod_test.sh` | `mod_test.py`, rejection of bad mods, and mods over HTTPS and HTTP/2 |
 | `tests/lb_test.py` | Backend groups: round robin, failover, least connections, health checks |
 | `tests/cluster_test.py` | Two front servers and a data server: the same key-value data through both, `trusted_proxy`, the rate limit per client |
+| `tests/timeout_test.py` | HTTP/2 connections that send nothing or only `PING`, streams whose window stays shut, slow readers that must not be cut. Takes about 90 seconds |
 | `tests/run_tests.sh stress` | `stress_test.py`, only with the `stress` argument |
 
 `run_tests.sh` and `tls_test.sh` test `target/release/carbon` unless `CARBON_SERVER` names another

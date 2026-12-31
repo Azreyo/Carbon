@@ -31,6 +31,7 @@ fi
 run "$ROOT/tests/mod_test.sh"
 run "$ROOT/tests/lb_test.py"
 run "$ROOT/tests/cluster_test.py"
+run "$ROOT/tests/timeout_test.py"
 
 echo
 if [ "$status" -eq 0 ]; then echo "all suites passed"; else echo "suites FAILED"; fi

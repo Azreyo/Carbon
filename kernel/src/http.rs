@@ -7,9 +7,10 @@ use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
@@ -67,6 +68,9 @@ pub struct Conn {
     pub active: AtomicU32,
     /// Last time bytes moved or a request finished, in ms since `epoch`.
     last_activity: AtomicU64,
+    /// When the last request in flight finished (or the connection was
+    /// ready for its first one), in ms since `epoch`.
+    quiet_since: AtomicU64,
     epoch: Instant,
     /// The connection's share of `max_connections`, held while anything uses it.
     _permit: OwnedSemaphorePermit,
@@ -80,6 +84,7 @@ impl Conn {
             requests: AtomicU32::new(0),
             active: AtomicU32::new(0),
             last_activity: AtomicU64::new(0),
+            quiet_since: AtomicU64::new(0),
             epoch: Instant::now(),
             _permit: permit,
         }
@@ -94,6 +99,24 @@ impl Conn {
     pub fn idle_ms(&self) -> u64 {
         let now = self.epoch.elapsed().as_millis() as u64;
         now.saturating_sub(self.last_activity.load(Ordering::Relaxed))
+    }
+
+    /// Starts the time `quiet_for` counts: the connection is ready for requests.
+    pub fn mark_quiet(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        self.quiet_since.store(now, Ordering::Relaxed);
+    }
+
+    /// How long no request has been in flight, or `None` while one is.
+    /// Unlike `idle_ms` this does not look at bytes: frames that belong to no
+    /// request (HTTP/2 PING, SETTINGS, WINDOW_UPDATE) do not shorten it.
+    pub fn quiet_for(&self) -> Option<Duration> {
+        if self.active.load(Ordering::Relaxed) != 0 {
+            return None;
+        }
+        let now = self.epoch.elapsed().as_millis() as u64;
+        let since = self.quiet_since.load(Ordering::Relaxed);
+        Some(Duration::from_millis(now.saturating_sub(since)))
     }
 }
 
@@ -111,13 +134,77 @@ impl ActiveGuard {
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.0.touch();
+        self.0.mark_quiet();
         self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Largest piece of a response body handed to an HTTP/2 stream at once.
+/// hyper passes a whole frame on as soon as the stream may send one byte, so
+/// a large frame would sit in the stream's buffer, out of sight of every
+/// limit, while the body counts as sent.
+pub const STREAM_PIECE: usize = 16 * 1024;
+
+tokio::task_local! {
+    /// The clock of the HTTP/2 stream the current task serves. Not set on
+    /// HTTP/1.x connections, where the connection's own send timeout applies.
+    pub static STREAM: Arc<StreamClock>;
+}
+
+/// Tells the task of an HTTP/2 stream (`net::Watched`) since when the
+/// response body has been waiting for the client to take more. A client that
+/// never opens the stream's window would otherwise hold the body, and what
+/// it pins (a backend connection, a mod's buffers, a file), for ever: hyper
+/// does not poll the body while it waits, so the body cannot time out itself.
+#[derive(Default)]
+pub struct StreamClock {
+    waiting: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl StreamClock {
+    /// Since when a piece of the body has been waiting to be taken.
+    pub fn waiting_since(&self) -> Option<tokio::time::Instant> {
+        self.waiting.lock().map_or(None, |waiting| *waiting)
+    }
+
+    fn set(&self, waiting: bool) {
+        if let Ok(mut since) = self.waiting.lock() {
+            *since = waiting.then(tokio::time::Instant::now);
+        }
     }
 }
 
 struct TrackedBody {
     inner: Body,
+    /// What is left of a frame that was larger than `STREAM_PIECE`.
+    rest: Bytes,
+    /// Set on an HTTP/2 stream.
+    clock: Option<Arc<StreamClock>>,
     _guard: ActiveGuard,
+}
+
+impl TrackedBody {
+    fn new(inner: Body, guard: ActiveGuard) -> Self {
+        let clock = STREAM.try_with(Arc::clone).ok();
+        if let Some(clock) = &clock {
+            // The response waits to be taken from now on
+            clock.set(!inner.is_end_stream());
+        }
+        TrackedBody {
+            inner,
+            rest: Bytes::new(),
+            clock,
+            _guard: guard,
+        }
+    }
+
+    /// Cuts the next piece off a frame of data on an HTTP/2 stream.
+    fn piece(&mut self, mut data: Bytes) -> Frame<Bytes> {
+        if data.len() > STREAM_PIECE {
+            self.rest = data.split_off(STREAM_PIECE);
+        }
+        Frame::data(data)
+    }
 }
 
 impl HttpBody for TrackedBody {
@@ -128,15 +215,54 @@ impl HttpBody for TrackedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let this = &mut *self;
+        let Some(clock) = this.clock.clone() else {
+            return Pin::new(&mut this.inner).poll_frame(cx);
+        };
+        // The client took what it was given. While the body itself waits (for
+        // a backend, for a file) its own timeouts apply, not the stream's.
+        clock.set(false);
+        let frame = if this.rest.is_empty() {
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => this.piece(data),
+                    Err(other) => other,
+                },
+                other => return other,
+            }
+        } else {
+            let rest = std::mem::take(&mut this.rest);
+            this.piece(rest)
+        };
+        clock.set(!this.is_end_stream());
+        Poll::Ready(Some(Ok(frame)))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.rest.is_empty() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let rest = self.rest.len() as u64;
+        let inner = self.inner.size_hint();
+        let lower = inner.lower().saturating_add(rest);
+        let mut hint = SizeHint::new();
+        hint.set_lower(lower);
+        // `set_upper` panics on a value below the lower bound
+        if let Some(upper) = inner.upper().map(|upper| upper.saturating_add(rest))
+            && upper >= lower
+        {
+            hint.set_upper(upper);
+        }
+        hint
+    }
+}
+
+impl Drop for TrackedBody {
+    fn drop(&mut self) {
+        if let Some(clock) = &self.clock {
+            clock.set(false);
+        }
     }
 }
 
@@ -467,10 +593,7 @@ pub async fn handle(
     if version == Version::HTTP_10 {
         *response.version_mut() = Version::HTTP_10;
     }
-    Ok(response.map(|inner| TrackedBody {
-        inner,
-        _guard: guard,
-    }))
+    Ok(response.map(|inner| TrackedBody::new(inner, guard)))
 }
 
 #[cfg(test)]

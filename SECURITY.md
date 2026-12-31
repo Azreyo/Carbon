@@ -89,7 +89,13 @@ list. HTTP/2 is offered only over TLS, through ALPN.
 
 - 10 seconds for the TLS handshake and 10 seconds for a header block
 - 5 seconds of idle time between keep-alive requests, 100 requests per HTTP/1.1 connection
-- 30 seconds for a client to accept data; an idle HTTP/2 connection is closed after 30 seconds
+- a client must take data that waits for it: nothing taken for 30 seconds, or less than 16 KiB
+  in 30 seconds, ends the connection
+- an HTTP/2 connection is closed when its first request does not arrive within 10 seconds or no
+  request has been in flight for 30 seconds, whatever other frames the client sends; a
+  connection that was told to close is dropped 10 seconds later if it is still there
+- an HTTP/2 stream whose client does not take the response for 60 seconds is reset, which frees
+  the backend connection, file or mod buffer behind it
 - request headers up to 16 KB, request paths for static files up to 2048 bytes
 - at most 100 concurrent streams per HTTP/2 connection
 - at most `max_connections` connections; further ones are refused
@@ -214,7 +220,10 @@ A mod **can**, for the requests routed to it:
 - `max_connections` is a global limit, not a per-client one, and rate limiting counts requests,
   not connections. One client can occupy all connections.
 - One client address may hold a quarter of a mod's `mod_buffer_limit`. Four addresses that send
-  bodies or WebSocket messages slowly, or do not read replies, can hold all of it for up to 30
-  seconds at a time; other clients of that mod get `503` or close code 1013 meanwhile. Other mods
-  and static files are not affected.
+  bodies or WebSocket messages slowly, or read replies slowly, can hold all of it; other clients
+  of that mod get `503` or close code 1013 meanwhile. Other mods and static files are not
+  affected. A client that reads nothing is cut off after 30 seconds (60 seconds on an HTTP/2
+  stream). One that keeps reading just above the minimum rate (16 KiB in 30 seconds) can hold a
+  reply for as long as it takes to read it at that rate: about half an hour for a reply of
+  1 MiB. The minimum rate is a compromise with clients on slow links.
 - Carbon has not had an external security audit.
