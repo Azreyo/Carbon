@@ -617,6 +617,27 @@ else:
                 problems.append(f"{name} forwarded")
         return st == 200 and not problems, "; ".join(problems) or st
 
+    # What a backend may take for the word of its proxy about the client
+    PX_CLAIMS = ("X-Forwarded-Port: 443", "X-Forwarded-Prefix: /admin", "X-Forwarded-Server: evil.test",
+                 "X-Forwarded-Ssl: on", "X-Forwarded-Scheme: https", "X-Forwarded-Uri: /admin",
+                 "X-Forwarded-Not-Invented-Yet: 1", "X-Forwarded: for=6.6.6.6",
+                 "Forwarded: for=6.6.6.6;proto=https", "Forwarded-For: 6.6.6.6", "X-Real-IP: 6.6.6.6",
+                 "X-Client-IP: 6.6.6.6", "X-Cluster-Client-IP: 6.6.6.6", "True-Client-IP: 6.6.6.6",
+                 "X-Original-URL: /admin", "X-Original-URI: /admin", "X-Rewrite-URL: /admin",
+                 "X-Original-Host: evil.test", "X-Host: evil.test", "X-HTTP-Host-Override: evil.test")
+
+    @proxy_check("proxy: client-sent forwarding, client address and URL override headers are removed")
+    def _():
+        st, _h, b, _c = pone(preq("GET", "/proxy/echo", close=True,
+                                  headers=PX_CLAIMS + ("X-Forward: kept", "X-Custom: kept")))
+        h = json.loads(b)["headers"]
+        passed_on = [line.split(":")[0] for line in PX_CLAIMS if line.split(":")[0].lower() in h]
+        kept = h.get("x-forward") == "kept" and h.get("x-custom") == "kept"
+        own = sorted(name for name in h if name.startswith("x-forwarded"))
+        return (st == 200 and not passed_on and kept
+                and own == ["x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"]), \
+            f"{st} passed on: {passed_on} kept: {kept} own: {own}"
+
     @proxy_check("proxy: POST with Content-Length body is forwarded")
     def _():
         payload = b"hello world"
@@ -791,6 +812,28 @@ else:
         dt = time.time() - t0
         return st == 504 and 1.5 <= dt <= 4.5, f"status {st} after {dt:.1f}s"
 
+    @proxy_check("proxy: backend that stalls in its body is cut off after about proxy_timeout (2 s)")
+    def _():
+        c = ProxyConn(10)
+        try:
+            t0 = time.time()
+            c.send(preq("GET", "/proxy/stall", close=True))
+            got = b""
+            try:
+                while True:
+                    chunk = c.s.recv(1 << 16)
+                    if not chunk:
+                        break
+                    got += chunk
+            except ConnectionError:
+                pass  # cut off with a reset
+            dt = time.time() - t0
+        finally:
+            c.close()
+        head, _, body = got.partition(b"\r\n\r\n")
+        return (head.startswith(b"HTTP/1.1 200 ") and body == b"first-" and 1.5 <= dt <= 4.5), \
+            f"{head[:15]!r} body {body!r} after {dt:.1f}s"
+
     @proxy_check("proxy: Content-Length body over proxy_max_body returns 413")
     def _():
         payload = b"x" * 70000  # limit is 65536 in run_tests.sh
@@ -856,6 +899,21 @@ else:
         def _(bad=bad):
             st, _h, b, _c = pone(preq("GET", bad, close=True))
             return st == 400 and "x-test-backend" not in _h, st
+
+    # Paths a backend could read as leaving the prefix: an encoded slash or
+    # backslash, and ".." with a path parameter (Tomcat, Jetty)
+    for bad in ("/proxy/..;/x", "/proxy/a/..;v=1/..;/x", "/proxy/.;/x", "/proxy/%2e%2e;a/x",
+                "/proxy/a%2f..%2f..%2fx", "/proxy/a%2Fb", "/proxy/a%5c..%5c..%5cx", "/proxy/a%5Cb"):
+        @proxy_check(f"proxy: {bad} returns 400 and does not reach the backend")
+        def _(bad=bad):
+            st, _h, b, _c = pone(preq("GET", bad, close=True))
+            return st == 400 and "x-test-backend" not in _h, st
+
+    for good in ("/proxy/echo;v=1/a;b?next=%2Fx%5c..%2f", "/proxy/echo/..a/b..;x/...?..;/.."):
+        @proxy_check(f"proxy: {good} is forwarded as it is")
+        def _(good=good):
+            st, _h, b, _c = pone(preq("GET", good, close=True))
+            return st == 200 and json.loads(b)["path"] == good[len("/proxy"):], f"{st} {b[:80]!r}"
 
     @proxy_check("proxy: server still serves static files after the proxy checks")
     def _():

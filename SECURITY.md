@@ -163,12 +163,14 @@ set. The values are compiled in (`kernel/src/http.rs`).
 
 ### Reverse proxy
 
-A proxied request is refused if, among other things, its framing is ambiguous (both
-`Content-Length` and `Transfer-Encoding`, differing lengths, a coding other than `chunked`), it
-has a duplicate or missing `Host`, or its path contains `.` or `..` segments (also written as
-`%2e`), a backslash or `#`. `CONNECT` and `TRACE` are refused. Hop-by-hop headers are removed,
-and client-sent `X-Forwarded-*`, `Forwarded` and `X-Real-IP` headers are replaced by the server's
-own. Request bodies are limited by `proxy_max_body`, backend response headers to 16 KB, and a
+A proxied request is refused if, among other things, its framing is ambiguous (differing lengths,
+a coding other than `chunked`), it has a duplicate or missing `Host`, or its path contains `.` or
+`..` segments (also written as `%2e`, or with path parameters as in `..;x`), a backslash, an
+encoded slash or backslash, or `#`. A request with both `Content-Length` and `Transfer-Encoding`
+is read as chunked, sent on without the `Content-Length`, and its connection is closed. `CONNECT`
+and `TRACE` are refused. Hop-by-hop headers are removed, and so are client-sent headers that name
+the client's address or another URL or host (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`,
+`X-Original-URL` and others); the server sets its own `X-Forwarded-For`, `-Proto` and `-Host`. Request bodies are limited by `proxy_max_body`, backend response headers to 16 KB, and a
 silent backend by `proxy_timeout`. The connection to the backend is plain HTTP, so keep backends
 on a loopback or otherwise trusted network.
 

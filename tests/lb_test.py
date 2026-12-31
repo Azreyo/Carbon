@@ -139,6 +139,9 @@ proxy_pass = /busy/ http://busy/
 proxy_pass = /checked/ http://checked/
 proxy_pass = /dead/ http://dead/
 proxy_pass = /single/ http://{HOST}:{B0}/
+proxy_pass = /join/ http://{HOST}:{B0}/echo
+proxy_pass = /joined/ http://{HOST}:{B0}/echo/
+proxy_pass = /bare http://{HOST}:{B0}/echo
 """)
 
     def log():
@@ -187,6 +190,20 @@ def run(backends, log):
           seen[:6])
     check("a route to one backend still reaches that backend",
           set(backends_of("/single/ping", 5)) == {B0})
+
+    # --- prefix and path are joined with one slash -----------------------------
+    joins = {}
+    for target in ("/join/users?id=1", "/join/", "/joined/users?id=1", "/joined/",
+                   "/bare/users?id=1", "/bare?id=1", "/bare"):
+        status, _, body = get(target)
+        joins[target] = json.loads(body)["path"] if status == 200 else status
+    check("path join: a URL path without a slash under a prefix with one",
+          (joins["/join/users?id=1"], joins["/join/"]) == ("/echo/users?id=1", "/echo/"), joins)
+    check("path join: no double slash when both end in one",
+          (joins["/joined/users?id=1"], joins["/joined/"]) == ("/echo/users?id=1", "/echo/"), joins)
+    check("path join: a prefix without a slash",
+          (joins["/bare/users?id=1"], joins["/bare?id=1"], joins["/bare"])
+          == ("/echo/users?id=1", "/echo?id=1", "/echo"), joins)
 
     # --- failover ------------------------------------------------------------
     backends[1].stop()

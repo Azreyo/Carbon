@@ -8,11 +8,12 @@ Endpoints:
   GET /ping            200 "pong"
   GET /health          200 "ok", or 503 "sick" between /sick and /well
   GET /sick, /well     make /health fail, or pass again
-  ANY /echo            200 JSON {method, path, headers, body}
+  ANY /echo            200 JSON {method, path, headers, body}; also /echo/... and /echo;...
   GET /chunked         chunked response, content is CHUNKED_PARTS joined
   GET /close           no Content-Length, body ends when the connection closes
   GET /large           5 MB body, byte n is n % 251
   GET /slow            sleeps 5 s, then 200 "slow"
+  GET /stall           200 with Content-Length 100, sends "first-", then nothing for 5 s
   GET /status/<code>   that status (no body for 204 / 304)
   GET /redirect        302 with Location: /proxy/ping
 HEAD works on all of them and sends no body. Every connection is closed after
@@ -88,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
 
-        if path == "/echo":
+        if path == "/echo" or path.startswith(("/echo/", "/echo;")):
             hdrs = {}
             for k, v in self.headers.items():
                 k = k.lower()
@@ -134,6 +135,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/slow":
             time.sleep(SLOW_SECONDS)
             self._simple(200, b"slow")
+        elif path == "/stall":
+            self._head(200, [("Content-Type", "text/plain"), ("Content-Length", "100")])
+            if self.command != "HEAD":
+                self.wfile.write(b"first-")
+                self.wfile.flush()
+                time.sleep(SLOW_SECONDS)
         elif path.startswith("/status/"):
             try:
                 code = int(path[len("/status/"):])

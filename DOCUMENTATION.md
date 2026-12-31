@@ -393,8 +393,8 @@ at all: a link inside the web root gets 403 there. Only regular files are served
 
 A 200 response carries `Content-Type`, `Content-Length`, `ETag`, `Last-Modified` and
 `Cache-Control: public, max-age=86400`. The `ETag` is built from the file size and modification
-time. A file dated after the year 9999 gets no `Last-Modified`. A request whose `If-None-Match` is `*` or contains the current `ETag` gets 304.
-`If-Modified-Since` and `Range` are not supported.
+time. A file dated after the year 9999 gets no `Last-Modified`. A request whose `If-None-Match` is
+`*` or contains the current `ETag` gets 304. `If-Modified-Since` and `Range` are not supported.
 
 ### MIME types
 
@@ -590,13 +590,18 @@ or sets the header to it.
 ### Path rewriting
 
 If the URL of the route has no path, the request target is forwarded unchanged. If it has a path,
-the path replaces the matched prefix. With `proxy_pass = /api/ http://127.0.0.1:3000/`, the
-request `/api/users?id=1` reaches the backend as `/users?id=1`.
+the path replaces the matched prefix, and one slash joins it to the rest: with `/api/` and
+`http://127.0.0.1:3000/v1`, `/api/users` becomes `/v1/users`. With
+`proxy_pass = /api/ http://127.0.0.1:3000/`, the request `/api/users?id=1` reaches the backend as `/users?id=1`.
 
 ### Request headers
 
-The kernel removes hop-by-hop headers and the headers named in `Connection`. It also removes any
-`Forwarded` and `X-Real-IP` sent by the client. It sets:
+The kernel removes hop-by-hop headers and the headers named in `Connection`. It also removes what
+a backend could take for its proxy's word about the client or the URL: every header whose name
+starts with `X-Forwarded-`, and `Forwarded`, `Forwarded-For`, `X-Forwarded`, `X-Real-IP`,
+`X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`, `X-Original-URL`, `X-Original-URI`,
+`X-Original-Host`, `X-Rewrite-URL`, `X-Host` and `X-HTTP-Host-Override`. This also applies to
+requests from a `trusted_proxy`. It sets:
 
 | Header | Value |
 |---|---|
@@ -611,7 +616,7 @@ The kernel removes hop-by-hop headers and the headers named in `Connection`. It 
 
 | Status | Cause |
 |---|---|
-| 400 | Method longer than 7 characters or not upper-case; absolute-form target on HTTP/1.x; target with control characters, `\`, `#`, or `.` or `..` segments; invalid framing headers; missing or repeated `Host`; `Connection` values too long; trailers in the request. |
+| 400 | Method longer than 7 characters or not upper-case; absolute-form target on HTTP/1.x; target with control characters, `\` or `#`; path with an encoded slash or backslash (`%2f`, `%5c`), or with a `.` or `..` segment, also as `%2e` or with path parameters (`..;x`); invalid framing headers; missing or repeated `Host`; `Connection` values too long; trailers in the request. |
 | 405 | `CONNECT` or `TRACE`. |
 | 408 | The client sends no more of its body for 30 seconds. |
 | 413 | Body larger than `proxy_max_body`. |

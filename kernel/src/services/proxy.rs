@@ -72,17 +72,29 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 /// Request headers the proxy writes itself: the framing, in one unambiguous
-/// form, and the forwarding headers, which a client must not be able to forge.
-const REPLACED: [&str; 8] = [
-    "content-length",
-    "transfer-encoding",
-    "expect",
-    "x-forwarded-for",
-    "x-forwarded-proto",
-    "x-forwarded-host",
+/// form.
+const REPLACED: [&str; 3] = ["content-length", "transfer-encoding", "expect"];
+
+/// Request headers that tell a backend who the client is, how it connected
+/// or which URL it asked for. They are a proxy's to write: a backend that
+/// believes its proxy would believe a client that sent one. Every name that
+/// starts with `FORWARDED_PREFIX` is one of them as well.
+const CLIENT_CLAIMS: [&str; 13] = [
     "forwarded",
+    "forwarded-for",
+    "x-forwarded",
     "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "true-client-ip",
+    "x-original-url",
+    "x-original-uri",
+    "x-rewrite-url",
+    "x-original-host",
+    "x-host",
+    "x-http-host-override",
 ];
+const FORWARDED_PREFIX: &str = "x-forwarded-";
 
 /// Index of the route with the longest prefix matching a request path.
 /// "/api" covers "/api" and "/api/x", but not "/apiary".
@@ -114,8 +126,11 @@ enum Framing {
 }
 
 /// A proxied target must be an absolute path without control characters and
-/// without "." or ".." segments (also written as %2e), so that the prefix
-/// that selected the route is the prefix the backend sees.
+/// without "." or ".." segments, so that the prefix that selected the route
+/// is the prefix the backend sees. The path is judged the way the most
+/// lenient backend would read it: "%2e" is a dot, "%2f" and "%5c" are
+/// separators, and a segment ends at its ";" (the path parameters Tomcat
+/// and Jetty remove before they resolve "..").
 fn target_is_safe(target: &str) -> bool {
     if !target.starts_with('/') {
         return false;
@@ -127,8 +142,18 @@ fn target_is_safe(target: &str) -> bool {
         return false;
     }
     let path = &target[..target.find('?').unwrap_or(target.len())];
+    let encoded_separator = path.as_bytes().windows(3).any(|escape| {
+        matches!(
+            escape,
+            [b'%', b'2', b'f' | b'F'] | [b'%', b'5', b'c' | b'C']
+        )
+    });
+    if encoded_separator {
+        return false;
+    }
     path.split('/').skip(1).all(|segment| {
-        let mut rest = segment.as_bytes();
+        let name = &segment[..segment.find(';').unwrap_or(segment.len())];
+        let mut rest = name.as_bytes();
         let mut dots = 0;
         loop {
             rest = match rest {
@@ -143,15 +168,27 @@ fn target_is_safe(target: &str) -> bool {
 
 /// The target the backend sees: the matched prefix replaced by the path of
 /// the route's URL, or the client's target when that URL has no path.
+///
+/// One slash joins the path and what followed the prefix. A prefix that ends
+/// in a slash took that slash from the target, so its path counts as ending
+/// in one too: "/api/" to "/v1" sends "/api/users" to "/v1/users".
 fn rewrite_target(route: &ProxyRoute, target: &str) -> Option<String> {
     if route.path.is_empty() {
         return Some(target.to_owned());
     }
-    let mut rest = target.strip_prefix(route.prefix.as_str())?;
-    if route.path.ends_with('/') {
-        rest = rest.strip_prefix('/').unwrap_or(rest);
+    let rest = target.strip_prefix(route.prefix.as_str())?;
+    let (base, slash) = match route.path.strip_suffix('/') {
+        Some(base) => (base, true),
+        None => (route.path.as_str(), route.prefix.ends_with('/')),
+    };
+    if slash {
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        Some(format!("{base}/{rest}"))
+    } else {
+        // The prefix ended at a segment: `rest` is empty, or starts with the
+        // slash or the "?" that followed it
+        Some(format!("{base}{rest}"))
     }
-    Some(format!("{}{rest}", route.path))
 }
 
 /// A Content-Length value: digits only.
@@ -187,6 +224,13 @@ fn connection_tokens(headers: &HeaderMap) -> Vec<&[u8]> {
         .map(<[u8]>::trim_ascii)
         .filter(|token| !token.is_empty())
         .collect()
+}
+
+/// Whether a request header is one of `CLIENT_CLAIMS`. Header names are in
+/// lower case.
+fn is_client_claim(name: &HeaderName) -> bool {
+    let name = name.as_str();
+    name.starts_with(FORWARDED_PREFIX) || CLIENT_CLAIMS.contains(&name)
 }
 
 fn is_hop_by_hop(name: &HeaderName, tokens: &[&[u8]]) -> bool {
@@ -280,6 +324,7 @@ fn upstream_request(
     let mut out = HeaderMap::with_capacity(headers.len() + 6);
     for (name, value) in headers {
         let dropped = REPLACED.contains(&name.as_str())
+            || is_client_claim(name)
             || (name != header::HOST && is_hop_by_hop(name, &tokens));
         if !dropped {
             out.append(name.clone(), value.clone());
@@ -499,6 +544,8 @@ impl Drop for Upstream {
 /// connection.
 struct Relay {
     body: Incoming,
+    /// What was asked for, for the log.
+    uri: Uri,
     limit: Duration,
     stalled: Pin<Box<Sleep>>,
     waiting: bool,
@@ -535,6 +582,11 @@ impl HttpBody for Relay {
                         this.stalled.as_mut().reset(Instant::now() + this.limit);
                     }
                     ready!(this.stalled.as_mut().poll(cx));
+                    log_warn!(
+                        Category::Http,
+                        "Proxy: backend timed out in its response body for {}",
+                        this.uri
+                    );
                     return Poll::Ready(Some(Err(io::ErrorKind::TimedOut.into())));
                 }
             }
@@ -1031,6 +1083,7 @@ impl Proxy {
         let mut response = Response::new(
             Relay {
                 body: up_body,
+                uri: parts.uri.clone(),
                 limit: self.timeout,
                 stalled: Box::pin(tokio::time::sleep(self.timeout)),
                 waiting: false,
@@ -1177,7 +1230,7 @@ mod tests {
             "/users?id=1"
         );
         assert_eq!(rewrite("/api/", "/v1/", "/api/users").unwrap(), "/v1/users");
-        assert_eq!(rewrite("/api/", "/v1", "/api/users").unwrap(), "/v1users");
+        assert_eq!(rewrite("/api/", "/v1", "/api/users").unwrap(), "/v1/users");
         assert_eq!(rewrite("/api", "/v1", "/api/users").unwrap(), "/v1/users");
         assert_eq!(rewrite("/api", "/v1/", "/api/users").unwrap(), "/v1/users");
         assert_eq!(
@@ -1192,6 +1245,164 @@ mod tests {
             "/api/users?id=1"
         );
         assert_eq!(rewrite("/api/", "/", "/other"), None);
+    }
+
+    #[test]
+    fn encoded_separators_and_path_parameters_are_unsafe() {
+        for target in [
+            // A backend that decodes these sees another path than the route did
+            "/a%2fb",
+            "/a/%2F../b",
+            "/a/..%2f..%2fb",
+            "/a/%5c",
+            "/a/..%5C..%5Cb",
+            // Tomcat and Jetty drop ";..." from a segment before they resolve it
+            "/..;",
+            "/a/..;/b",
+            "/a/..;x=1/b",
+            "/a/.;/b",
+            "/a/.;x",
+            "/a/..;?x",
+            "/a/%2e%2e;x/b",
+            "/a/%2E;",
+            "/a/.%2e;a;b/c",
+        ] {
+            assert!(!target_is_safe(target), "{target:?}");
+        }
+        for target in [
+            "/a;x=1/b",
+            "/a/b;..",
+            "/a/b;x/..c",
+            "/a/;x/b",
+            "/a/...;x",
+            "/a/..b;x",
+            "/a/%2",
+            "/a/%2g%5",
+            "/a?x=%2f..%2f&y=%5c",
+            "/a?..;/..",
+        ] {
+            assert!(target_is_safe(target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn prefix_and_path_join_with_one_slash() {
+        // (prefix, path of the route's URL, target of the client, target for the backend)
+        let table = [
+            // No path: forwarded as it is
+            ("/api/", "", "/api/users?id=1", "/api/users?id=1"),
+            ("/api", "", "/api", "/api"),
+            ("/", "", "/users", "/users"),
+            // "/"
+            ("/api/", "/", "/api/", "/"),
+            ("/api/", "/", "/api/?id=1", "/?id=1"),
+            ("/api/", "/", "/api/users?id=1", "/users?id=1"),
+            ("/api", "/", "/api", "/"),
+            ("/api", "/", "/api?id=1", "/?id=1"),
+            ("/api", "/", "/api/", "/"),
+            ("/api", "/", "/api/users?id=1", "/users?id=1"),
+            ("/", "/", "/users", "/users"),
+            // "/v1": a prefix with a slash makes it "/v1/"
+            ("/api/", "/v1", "/api/", "/v1/"),
+            ("/api/", "/v1", "/api/?id=1", "/v1/?id=1"),
+            ("/api/", "/v1", "/api/users", "/v1/users"),
+            ("/api/", "/v1", "/api/users?id=1", "/v1/users?id=1"),
+            (
+                "/api/",
+                "/v1",
+                "/api/a/b/?next=/api/c",
+                "/v1/a/b/?next=/api/c",
+            ),
+            ("/api", "/v1", "/api", "/v1"),
+            ("/api", "/v1", "/api?id=1", "/v1?id=1"),
+            ("/api", "/v1", "/api/", "/v1/"),
+            ("/api", "/v1", "/api/users?id=1", "/v1/users?id=1"),
+            ("/", "/v1", "/", "/v1/"),
+            ("/", "/v1", "/users?id=1", "/v1/users?id=1"),
+            // "/v1/"
+            ("/api/", "/v1/", "/api/", "/v1/"),
+            ("/api/", "/v1/", "/api/?id=1", "/v1/?id=1"),
+            ("/api/", "/v1/", "/api/users?id=1", "/v1/users?id=1"),
+            ("/api", "/v1/", "/api", "/v1/"),
+            ("/api", "/v1/", "/api?id=1", "/v1/?id=1"),
+            ("/api", "/v1/", "/api/", "/v1/"),
+            ("/api", "/v1/", "/api/users?id=1", "/v1/users?id=1"),
+            ("/", "/v1/", "/users?id=1", "/v1/users?id=1"),
+            // A slash the client doubled is not what joins the two
+            ("/api", "/v1", "/api//users", "/v1//users"),
+            ("/api", "/v1/", "/api//users", "/v1//users"),
+            ("/api/", "/v1", "/api//users", "/v1/users"),
+            ("/api/", "/v1/", "/api//users", "/v1/users"),
+        ];
+        for (prefix, path, target, expected) in table {
+            assert_eq!(
+                rewrite_target(&route(prefix, path), target).as_deref(),
+                Some(expected),
+                "proxy_pass = {prefix} http://backend{path}, request {target}"
+            );
+        }
+        assert_eq!(rewrite_target(&route("/api/", "/v1"), "/other"), None);
+    }
+
+    #[test]
+    fn client_claims_are_removed() {
+        let claims = [
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "evil.test"),
+            ("x-forwarded-port", "443"),
+            ("x-forwarded-prefix", "/admin"),
+            ("x-forwarded-server", "evil.test"),
+            ("x-forwarded-ssl", "on"),
+            ("x-forwarded-scheme", "https"),
+            ("x-forwarded-uri", "/admin"),
+            ("x-forwarded-not-invented-yet", "1"),
+            ("x-forwarded", "for=6.6.6.6"),
+            ("forwarded", "for=6.6.6.6;proto=https"),
+            ("forwarded-for", "6.6.6.6"),
+            ("x-real-ip", "6.6.6.6"),
+            ("x-client-ip", "6.6.6.6"),
+            ("x-cluster-client-ip", "6.6.6.6"),
+            ("true-client-ip", "6.6.6.6"),
+            ("x-original-url", "/admin"),
+            ("x-original-uri", "/admin"),
+            ("x-rewrite-url", "/admin"),
+            ("x-original-host", "evil.test"),
+            ("x-host", "evil.test"),
+            ("x-http-host-override", "evil.test"),
+        ];
+        let kept = [
+            HOST,
+            ("x-forward", "kept"),
+            ("x-real-ip-of-my-cat", "kept"),
+            ("x-custom", "kept"),
+        ];
+        let mut sent = kept.to_vec();
+        sent.extend(claims);
+        // Naming them in Connection does not take the proxy's own away
+        sent.push(("connection", "X-Forwarded-For, x-forwarded-proto"));
+        sent.push(("connection", "X-Forwarded-Host"));
+        let (request, _) = plan("GET", "/api/x", &sent).unwrap();
+
+        let headers = request.headers();
+        let mut names: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "connection",
+                "host",
+                "x-custom",
+                "x-forward",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+                "x-real-ip-of-my-cat",
+            ]
+        );
+        assert_eq!(value(headers, "x-forwarded-for"), Some("10.1.2.3"));
+        assert_eq!(value(headers, "x-forwarded-proto"), Some("http"));
+        assert_eq!(value(headers, "x-forwarded-host"), Some("example.test"));
     }
 
     #[test]
@@ -1654,5 +1865,226 @@ mod tests {
         assert!(!answers("HTTP/1.1 500 Internal Server Error\r\n\r\n").await);
         assert!(!answers("HTTP/1.1 404 Not Found\r\n\r\n").await);
         assert!(!answers("garbage\r\n").await);
+    }
+
+    // --- one exchange against a backend that misbehaves, over real sockets ---
+
+    /// The `proxy_timeout` of these tests.
+    const LIMIT: Duration = Duration::from_millis(400);
+    /// What a timeout may be late by on a busy machine.
+    const LATE: Duration = Duration::from_secs(3);
+
+    /// A proxy with one route, to `backend`, behind an HTTP/1 listener the
+    /// way `net.rs` serves one. Returns the listener's address.
+    async fn front(backend: SocketAddr) -> (SocketAddr, Arc<Proxy>) {
+        let mut config = Config {
+            proxy_routes: vec![route("/", "")],
+            proxy_max_body: 256 * 1024 * 1024,
+            ..Config::default()
+        };
+        config.proxy_routes[0].host = backend.ip().to_string();
+        config.proxy_routes[0].port = backend.port();
+        let mut proxy = Proxy::new(&config).unwrap();
+        proxy.timeout = LIMIT;
+        let proxy = Arc::new(proxy);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::clone(&proxy);
+        tokio::spawn(async move {
+            while let Ok((stream, peer)) = listener.accept().await {
+                let proxy = Arc::clone(&shared);
+                let service = hyper::service::service_fn(move |request| {
+                    let proxy = Arc::clone(&proxy);
+                    async move {
+                        let response = proxy.forward(0, request, peer.ip(), false, true).await;
+                        Ok::<_, std::convert::Infallible>(response)
+                    }
+                });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service),
+                );
+            }
+        });
+        (addr, proxy)
+    }
+
+    /// Requests the backend of `proxy` is counted for.
+    fn in_flight(proxy: &Proxy) -> usize {
+        proxy.backends[0].group.servers[0]
+            .active
+            .load(Ordering::Relaxed)
+    }
+
+    /// Sends `request` and reads until the proxy closes the connection.
+    /// Returns what came and how long it took.
+    async fn exchange(front: SocketAddr, request: &[u8]) -> (String, Duration) {
+        let began = Instant::now();
+        let mut stream = TcpStream::connect(front).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        // A connection that is cut may end in a reset: what came still counts
+        let read = timeout(LIMIT * 4 + LATE, stream.read_to_end(&mut answer)).await;
+        assert!(read.is_ok(), "the proxy held the connection: {answer:?}");
+        (
+            String::from_utf8_lossy(&answer).into_owned(),
+            began.elapsed(),
+        )
+    }
+
+    /// Reads a request head from a backend connection.
+    async fn read_head(stream: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+    }
+
+    const GET: &[u8] = b"GET /x HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_backend_that_takes_no_connection_gets_proxy_timeout() {
+        // A full accept queue: the next connection attempt gets no answer
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let backend = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        let mut full = false;
+        for _ in 0..16 {
+            match timeout(Duration::from_millis(300), TcpStream::connect(backend)).await {
+                Ok(Ok(stream)) => queued.push(stream),
+                _ => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        if !full {
+            eprintln!("skipped: this kernel never fills the accept queue");
+            return;
+        }
+
+        let (front, proxy) = front(backend).await;
+        let (answer, took) = exchange(front, GET).await;
+        assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+        assert!(took >= LIMIT && took < LIMIT + LATE, "{took:?}");
+        assert_eq!(in_flight(&proxy), 0);
+        drop((listener, queued));
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_never_answers_gets_proxy_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_head(&mut stream).await;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let (front, proxy) = front(backend).await;
+        let (answer, took) = exchange(front, GET).await;
+        assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+        assert!(took >= LIMIT && took < LIMIT + LATE, "{took:?}");
+        assert_eq!(in_flight(&proxy), 0);
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_takes_no_request_body_gets_proxy_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Accepts and reads nothing
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let (front, proxy) = front(backend).await;
+        let began = Instant::now();
+        let stream = TcpStream::connect(front).await.unwrap();
+        let (mut reader, mut writer) = stream.into_split();
+        // More than the socket buffers between here and the backend hold
+        const BODY: usize = 128 * 1024 * 1024;
+        let sending = tokio::spawn(async move {
+            let head =
+                format!("POST /x HTTP/1.1\r\nHost: example.test\r\nContent-Length: {BODY}\r\n\r\n");
+            let block = vec![b'x'; 64 * 1024];
+            let mut sent = 0;
+            if writer.write_all(head.as_bytes()).await.is_err() {
+                return sent;
+            }
+            while sent < BODY && writer.write_all(&block).await.is_ok() {
+                sent += block.len();
+            }
+            sent
+        });
+        let mut answer = Vec::new();
+        let read = timeout(LIMIT * 4 + LATE, reader.read_to_end(&mut answer)).await;
+        let took = began.elapsed();
+        assert!(read.is_ok(), "the proxy held the connection");
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 504 "), "{answer}");
+        assert!(took >= LIMIT && took < LIMIT * 2 + LATE, "{took:?}");
+        sending.abort();
+        // The body was not taken in to be held: the backend stopped the client
+        let sent = sending.await.unwrap_or(0);
+        assert!(sent < BODY, "all {sent} bytes were taken");
+        assert_eq!(in_flight(&proxy), 0);
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_stalls_in_its_body_is_cut_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_head(&mut stream).await;
+            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst-";
+            stream.write_all(head).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let (front, proxy) = front(backend).await;
+        let (answer, took) = exchange(front, GET).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nfirst-"), "{answer}");
+        assert!(took >= LIMIT && took < LIMIT + LATE, "{took:?}");
+        // The backend's slot is free again, for least connections
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(in_flight(&proxy), 0);
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_stalls_between_chunks_is_cut_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_head(&mut stream).await;
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            stream.write_all(head).await.unwrap();
+            // Slow, but never silent for as long as the limit: not cut
+            for _ in 0..6 {
+                tokio::time::sleep(LIMIT / 2).await;
+                stream.write_all(b"5\r\nslow-\r\n").await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+
+        let (front, proxy) = front(backend).await;
+        let (answer, took) = exchange(front, GET).await;
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert_eq!(answer.matches("slow-").count(), 6, "{answer}");
+        // No final chunk: the client can tell the response is not whole
+        assert!(!answer.ends_with("0\r\n\r\n"), "{answer}");
+        assert!(took >= LIMIT * 4 && took < LIMIT * 4 + LATE, "{took:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(in_flight(&proxy), 0);
     }
 }
