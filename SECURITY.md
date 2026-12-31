@@ -54,7 +54,10 @@ call only the functions of the `carbon_v1` interface; every buffer they pass is 
 Each mod runs under a memory quota per instance (`mod_memory_limit`, 16M), a CPU budget per
 request (`mod_cpu_ms`, 50), a limited pool of instances, body size limits and a cap on the kernel
 memory held for its requests (`mod_buffer_limit`). An instance that traps or times out is thrown
-away, and a mod that fails five times within 60 seconds is switched off for a while.
+away. A client whose requests make a mod fail five times within 60 seconds is refused by that
+mod for a while; the mod is switched off for everybody only when it fails for several clients and
+more often than it works, so one client that knows a crashing request cannot take a mod away from
+the others.
 
 ### Kernel sandbox
 
@@ -237,4 +240,8 @@ A mod **can**, for the requests routed to it:
   stream). One that keeps reading just above the minimum rate (16 KiB in 30 seconds) can hold a
   reply for as long as it takes to read it at that rate: about half an hour for a reply of
   1 MiB. The minimum rate is a compromise with clients on slow links.
+- Several client addresses that work together can still switch a mod off when they know a request
+  it crashes on and the mod has little other traffic: five addresses with one such request each
+  within 60 seconds, while the mod answers fewer requests than that. An IPv6 network of 64 bits
+  counts as one client here.
 - Carbon has not had an external security audit.

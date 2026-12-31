@@ -354,16 +354,36 @@ Starting an instance, including `carbon_init`, may use ten times the limit.
 | All instances busy | 503, `Retry-After: 1` |
 | `mod_buffer_limit` reached | 503, `Retry-After: 1` |
 | The mod is switched off | 503, `Retry-After: 5` |
+| The mod keeps failing for this client | 503, `Retry-After: 5` |
 
 After a trap or a timeout the instance is thrown away.
 
 Traps, timeouts, failed starts and unknown return values count as failures.
-Five failures within 60 s switch the mod off for 5 s. Failures of requests that
-were already running at that moment change nothing. After the pause the kernel
-tries the mod with one request per second. If one succeeds, the mod is on
-again. If one fails, the mod is off again at once, for twice as long, up to
-300 s. Once the mod has answered requests for 60 s without a failure, the pause
-is back at 5 s.
+
+A failure belongs to the client whose request or WebSocket event it happened
+on. Five failures of one client within 60 s make the mod refuse that client
+for 5 s; everybody else is served. A client is an IPv4 address or an IPv6
+network of 64 bits. Without this, anyone who found a request your mod crashes
+on could switch it off for all its users with five requests a minute. Fix the
+crash all the same: every failure costs a fresh instance.
+
+The mod as a whole is switched off for 5 s when both hold within 60 s: it has
+failed for five different clients (one client counts once, a failed start
+counts each time), and it has failed more often than it has answered. A mod
+that is broken for everyone is switched off as before; a mod that works for
+most requests stays on.
+
+Both follow the same rules from there. Failures of requests that were already
+running at that moment change nothing. After the pause the kernel tries the
+mod with one request per second. If one succeeds, the mod is on again. If one
+fails, it is off again at once, for twice as long, up to 300 s. Once requests
+have been answered for 60 s without a failure, the pause is back at 5 s. For
+the mod as a whole a client that has already counted within the last 60 s does
+not count again, here either: the mod stays at one request per second until a
+request succeeds or fails for another client.
+
+The news that a connection has ended (`carbon_on_ws_close`) is delivered also
+for a client that is being refused.
 
 ## Key-value data
 

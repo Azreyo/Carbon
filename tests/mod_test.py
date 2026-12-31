@@ -85,8 +85,8 @@ class Answer:
         return f"status {self.status}, body {self.body[:120]!r}"
 
 
-def request(method, path, headers=None, body=None, chunked=False):
-    source = next_source()
+def request(method, path, headers=None, body=None, chunked=False, source=None):
+    source = source or next_source()
     conn = http.client.HTTPConnection(HOST, PORT, timeout=TIMEOUT, source_address=source)
     start = time.monotonic()
     try:
@@ -105,8 +105,8 @@ def request(method, path, headers=None, body=None, chunked=False):
         conn.close()
 
 
-def get(path, headers=None):
-    return request("GET", path, headers)
+def get(path, headers=None, source=None):
+    return request("GET", path, headers, source=source)
 
 
 def raw(payload):
@@ -373,6 +373,34 @@ def test_breaker():
     statuses = [get("/breaker").status for _ in range(3)]
     check("breaker: the mod answers again after the longer pause",
           statuses == [200] * 3, statuses)
+
+
+def test_poison():
+    """One client that knows a request the mod crashes on must not be able
+    to switch the mod off for everybody else."""
+    attacker = next_source()
+    if attacker is None:
+        return
+    others = []
+    crashes = []
+    for _ in range(8):
+        crashes.append(get("/trap?panic", source=attacker).status)
+        others.append(get("/trap").status)
+    check("poison: one client's crashes do not switch the mod off for the others",
+          others == [200] * 8, others)
+    check("poison: ... but that client is refused after five of them",
+          crashes[:5] == [500] * 5 and crashes[5:] == [503] * 3, crashes)
+    a = get("/trap", source=attacker)
+    check("poison: ... also for requests that would not crash, with Retry-After: 5",
+          a.status == 503 and a.get("Retry-After") == "5", a)
+    if ARGS.log:
+        check("poison: the refusal is logged with the client's address",
+              log_has("[trap] keeps failing for", attacker[0]))
+        check("poison: the mod itself was never switched off",
+              not log_has("[trap] keeps failing: switched off"))
+    time.sleep(5.5)
+    a = get("/trap", source=attacker)
+    check("poison: after the pause the client is served again", a.status == 200, a)
 
 
 def test_buffers():
@@ -1171,7 +1199,7 @@ def main():
         start_slow_message()
     except Exception as error:
         check("start_slow_message ran to the end", False, repr(error))
-    for test in (test_threads, test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
+    for test in (test_threads, test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_poison, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
         try:

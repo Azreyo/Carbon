@@ -36,7 +36,7 @@ use super::api::{self, Caps, ModRequest, ModState, RequestHead, ResponseDraft};
 use super::buffers::{Buffers, Held};
 use super::kv::Kv;
 use super::mem::{self, PAGE};
-use super::supervisor::Breaker;
+use super::supervisor::{Supervisor, Tripped};
 use super::watch::{LeakReport, Sample, WatchConfig, Watcher};
 use crate::config::{Config, LeakAction, ModConfig, ModLimits};
 use crate::http::{
@@ -210,7 +210,7 @@ struct Mod {
     /// One permit per instance that may exist.
     slots: Arc<Semaphore>,
     idle: Mutex<Vec<Instance>>,
-    breaker: Mutex<Breaker>,
+    breaker: Mutex<Supervisor>,
     clock: Arc<Clock>,
     exports_ws_close: bool,
     /// Numbers its WebSocket connections. Each mod has its own, so none
@@ -289,7 +289,7 @@ impl Mod {
             watch: WatchConfig::for_quota(config.limits.memory_limit),
             slots: Arc::new(Semaphore::new(instances)),
             idle: Mutex::new(Vec::with_capacity(instances)),
-            breaker: Mutex::new(Breaker::default()),
+            breaker: Mutex::new(Supervisor::default()),
             clock,
             exports_ws_close,
             next_connection: AtomicI64::new(1),
@@ -394,14 +394,24 @@ impl Mod {
         Duration::from_millis(self.limits.cpu_ms.into())
     }
 
-    fn failed(&self) {
-        if let Some(pause) = lock(&self.breaker).failure(Instant::now()) {
-            log_error!(
+    /// Records a failure. `client` is the one whose request it happened on.
+    fn failed(&self, client: Option<IpAddr>) {
+        let tripped = lock(&self.breaker).failure(client, Instant::now());
+        match tripped {
+            Tripped::No => {}
+            Tripped::Mod(pause) => log_error!(
                 Category::Mod,
                 "[{}] keeps failing: switched off for {} s",
                 self.name,
                 pause.as_secs()
-            );
+            ),
+            Tripped::Client(client, pause) => log_warn!(
+                Category::Mod,
+                "[{}] keeps failing for {}: its requests are refused for {} s",
+                self.name,
+                client,
+                pause.as_secs()
+            ),
         }
     }
 
@@ -421,7 +431,8 @@ impl Mod {
                 Ok(instance) => instance,
                 Err(error) => {
                     log_error!(Category::Mod, "[{}] {}", self.name, error);
-                    self.failed();
+                    // No request is to blame for an instance that does not start
+                    self.failed(None);
                     return Outcome::Failed(StatusCode::INTERNAL_SERVER_ERROR);
                 }
             },
@@ -455,7 +466,7 @@ impl Mod {
 
         let outcome = match result {
             Ok(code @ (api::DONE | api::DECLINE)) => {
-                if self.keep(&mut instance, refused) {
+                if self.keep(&mut instance, refused, client) {
                     lock(&self.idle).push(instance);
                 }
                 // A body is sent for a request the mod answered itself and
@@ -492,7 +503,7 @@ impl Mod {
             Ok(other) => {
                 // A mod that does not keep to the ABI is as broken as one that crashes
                 drop(instance);
-                self.failed();
+                self.failed(Some(client));
                 log_error!(
                     Category::Mod,
                     "[{}] {} returned {}, which means nothing",
@@ -505,7 +516,7 @@ impl Mod {
             Err(error) => {
                 // Whatever state the instance is in, nobody will see it again
                 drop(instance);
-                self.failed();
+                self.failed(Some(client));
                 if matches!(error.downcast_ref::<Trap>(), Some(Trap::Interrupt)) {
                     log_error!(
                         Category::Mod,
@@ -525,7 +536,7 @@ impl Mod {
     }
 
     /// Looks at an instance after a request and says whether it stays.
-    fn keep(&self, instance: &mut Instance, refused_before: u64) -> bool {
+    fn keep(&self, instance: &mut Instance, refused_before: u64, client: IpAddr) -> bool {
         instance.served += 1;
         let state = instance.store.data();
         if state.memory_refusals() > refused_before {
@@ -537,10 +548,10 @@ impl Mod {
                 self.name,
                 self.limits.memory_limit / 1024
             );
-            lock(&self.breaker).success(Instant::now());
+            lock(&self.breaker).success(client, Instant::now());
             return false;
         }
-        lock(&self.breaker).success(Instant::now());
+        lock(&self.breaker).success(client, Instant::now());
 
         let stats = state.heap.stats();
         let sample = Sample {
@@ -825,8 +836,9 @@ impl ModHost {
             )
         };
 
-        // A mod that is switched off does not get its requests read either
-        if lock(&module.breaker).is_off(Instant::now()) {
+        // A mod that is switched off does not get its requests read either,
+        // and neither does a client the mod keeps failing for
+        if lock(&module.breaker).is_off(client, Instant::now()) {
             return busy("5", keep_alive && !unread);
         }
         let max_body = usize::try_from(module.limits.max_body).unwrap_or(usize::MAX);
@@ -850,7 +862,7 @@ impl ModHost {
             Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT),
         };
 
-        if !lock(&module.breaker).allows(Instant::now()) {
+        if !lock(&module.breaker).allows(client, Instant::now()) {
             return busy("5", keep_alive);
         }
         let slots = Arc::clone(&module.slots);
@@ -1107,7 +1119,15 @@ impl Mod {
         call: Call,
         body: Bytes,
     ) -> Result<Outcome, Unserved> {
-        if !lock(&self.breaker).allows(Instant::now()) {
+        let allowed = {
+            let mut breaker = lock(&self.breaker);
+            match call {
+                // Also for a client the mod is refused to: see `allows_anyone`
+                Call::WsClose => breaker.allows_anyone(Instant::now()),
+                _ => breaker.allows(session.client, Instant::now()),
+            }
+        };
+        if !allowed {
             return Err(Unserved::Off);
         }
         let held = self

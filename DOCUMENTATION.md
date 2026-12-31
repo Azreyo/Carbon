@@ -699,7 +699,7 @@ was sent, and stay that size until it ends. They are not part of `mod_buffer_lim
 | 1008 | A message was not complete after 30 seconds, or the client is over the rate limit with messages, pings or pongs. |
 | 1009 | Message or frame too large. |
 | 1011 | The mod failed. |
-| 1013 | The mod is switched off, all instances are busy, or `mod_buffer_limit` is reached. |
+| 1013 | The mod is switched off or refuses this client after repeated failures, all instances are busy, or `mod_buffer_limit` is reached. |
 
 A mod may close with its own code. When closing, the server waits up to 1 second for the peer.
 
@@ -738,7 +738,7 @@ The kernel:
 | Memory | An instance cannot grow beyond `mod_memory_limit`. |
 | CPU | A request that runs longer than `mod_cpu_ms` is stopped with 504. |
 | Failures | A trap or a value the interface does not define gives 500 and discards the instance. |
-| Breaker | 5 failures within 60 seconds switch the mod off for 5 seconds. The pause doubles on each further trip, up to 300 seconds. Requests get 503 meanwhile. |
+| Breaker | A failure counts for the client whose request caused it. A client with 5 failures within 60 seconds is refused by that mod for 5 seconds (503); other clients are served. The mod is switched off for everybody when it has failed for 5 different clients within 60 seconds and has failed more often than it has answered in that time. The pause doubles on each further trip, up to 300 seconds. Details in [mods/README.md](mods/README.md#failures). |
 | Leaks | Long-lived memory whose floor keeps rising is logged as `LEAK_SUSPECT`, and the instance is replaced unless `mod_leak_action = warn`. |
 | Concurrency | If all instances stay busy for 500 ms, the request gets 503. |
 | Buffers | Bodies held for a mod are bounded by `mod_buffer_limit`, and one client address may use at most a quarter of it (but always one body of the largest size). |
