@@ -945,8 +945,11 @@ the configuration from environment variables.
 Every `*.conf` file in `/app/conf.d/` is appended to the generated configuration. This is how mods
 are configured in a container. A fragment cannot set a key again that the generated configuration
 already has; use the variable for it. The entrypoint refuses a boolean variable that is neither
-true nor false, a numeric variable that is not a number, and any value with a line break. The image includes `/app/mods/hello.wasm`,
-`/app/mods/headers.wasm` and `/app/mods/ws_echo.wasm`.
+true nor false, a numeric variable that is not a number, and any value with a line break. The image
+includes `/app/mods/hello.wasm`, `/app/mods/headers.wasm` and `/app/mods/ws_echo.wasm`.
+
+The server runs as user `carbon` (uid 1000), which can write in `/app/log` only. The generated
+configuration is `/tmp/server.conf`. A mounted key must be readable by that user.
 
 ```sh
 docker build -t carbon .

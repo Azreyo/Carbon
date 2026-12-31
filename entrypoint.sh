@@ -91,8 +91,8 @@ generate_config() {
         return 0
     fi
 
-    # With a read-only root filesystem (as in docker-compose.yml) /app cannot
-    # be written; the generated config then goes to /tmp, which is a tmpfs.
+    # The server's user cannot write in /app, so the generated config goes to
+    # /tmp, unless a writable server.conf was mounted.
     if ! ( : >> "$CONFIG_FILE" ) 2>/dev/null; then
         CONFIG_FILE="/tmp/server.conf"
     fi

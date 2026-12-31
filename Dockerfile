@@ -34,7 +34,7 @@ RUN mkdir -p /out/mods && \
     cp target/release/carbon /out/ && \
     cd mods/target/wasm32-unknown-unknown/release && \
     cp hello.wasm headers.wasm ws_echo.wasm /out/mods/ && \
-    chmod 500 /out/carbon && \
+    chmod 555 /out/carbon && \
     chmod 444 /out/mods/*.wasm
 
 
@@ -50,18 +50,21 @@ RUN addgroup -g 1000 carbon && \
 WORKDIR /app
 
 RUN mkdir -p /app/www /app/log /app/ssl/cert /app/ssl/key /app/mods /app/conf.d && \
-    chown -R carbon:carbon /app && \
-    chown root:root /app/mods /app/conf.d && \
+    chown carbon:carbon /app/log && \
+    chown -R root:carbon /app/ssl && \
     chmod 755 /app /app/www /app/log /app/mods /app/conf.d && \
-    chmod 700 /app/ssl /app/ssl/cert /app/ssl/key
+    chmod 750 /app/ssl /app/ssl/cert /app/ssl/key
 
-COPY --from=builder --chown=carbon:carbon /out/carbon /app/carbon
+# The server runs as carbon and can write in /app/log only: not its own
+# program, its start script or the files it serves. The generated
+# configuration goes to /tmp.
+COPY --from=builder /out/carbon /app/carbon
 COPY --from=builder /out/mods/ /app/mods/
-COPY --chown=carbon:carbon www/ /app/www/
-COPY --chown=carbon:carbon README.md DOCUMENTATION.md LICENSE server.conf /app/
-COPY --chown=carbon:carbon entrypoint.sh /app/entrypoint.sh
+COPY www/ /app/www/
+COPY README.md DOCUMENTATION.md LICENSE server.conf /app/
+COPY entrypoint.sh /app/entrypoint.sh
 
-RUN chmod 500 /app/entrypoint.sh && \
+RUN chmod 555 /app/entrypoint.sh && \
     chmod 644 /app/README.md /app/DOCUMENTATION.md /app/LICENSE
 
 USER carbon
