@@ -247,6 +247,15 @@ def test_headers():
         check(f"headers: {path} does not slip past the route",
               a.status != 200 or a.get("X-Served-By") == "carbon",
               f"{a.status} without the mod's headers, Cache-Control {a.all('Cache-Control')}")
+    # /site/private belongs to another mod, which answers by itself. No spelling
+    # of a path below it may be answered by the mod of /site, which declines
+    # and so would hand out the file.
+    for path in ("/site/private/secret.txt", "/site//private/secret.txt",
+                 "/site/%70rivate/secret.txt", "//site//private//secret.txt",
+                 "/%73ite/private/secret.txt", "/site/./private/secret.txt"):
+        a = get(path)
+        check(f"routes: {path} cannot slip past the nested route",
+              b"GUARDED" not in a.body, f"{a.status} {a.body[:40]!r}")
 
 
 # --- echo: what a mod sees of a request --------------------------------------

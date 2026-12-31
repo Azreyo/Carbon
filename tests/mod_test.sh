@@ -53,6 +53,8 @@ mkdir -p "$RUN_DIR/log" "$RUN_DIR/ssl" "$RUN_DIR/www/site" "$RUN_DIR/www/subdir"
 cp "$ROOT"/www/* "$RUN_DIR/www/"
 echo "<html><body>mod test page</body></html>" > "$RUN_DIR/www/site/page.html"
 echo "mod test data" > "$RUN_DIR/www/site/data.txt"
+mkdir -p "$RUN_DIR/www/site/private"
+echo "GUARDED" > "$RUN_DIR/www/site/private/secret.txt"
 # Outside the web root, and a symlink that points to it
 echo "TOPSECRET" > "$RUN_DIR/secret.txt"
 ln -s ../secret.txt "$RUN_DIR/www/escape.txt"
@@ -96,6 +98,8 @@ CONF
     echo "mod_max_response = wstight 128K"
     echo "mod_buffer_limit = wstight 256K"
     mod headers headers /site
+    # A mod that answers by itself, nested in the route of one that declines
+    mod guard t_echo /site/private
     mod echo t_echo
     mod trap t_trap
     mod breaker t_trap
@@ -265,6 +269,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout ssl/key.pem -out ssl/cert.pem 
     echo "ssl_key_path = ssl/key.pem"
     echo "mod_max_body = 64K"
     mod headers headers /site
+    # A mod that answers by itself, nested in the route of one that declines
+    mod guard t_echo /site/private
     mod echo t_echo
     mod trap t_trap
 } > tls.conf

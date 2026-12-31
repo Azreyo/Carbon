@@ -265,9 +265,16 @@ covers whole path segments: `/api` covers `/api` and `/api/x`, but not `/apiary`
 `proxy_pass` and `mod_route` prefixes the longest match wins. A path that no prefix covers is a
 static file.
 
-Proxy routes are matched against the path as the client sent it. Mod routes and `ws_route` are
-also matched against the normalised path when the raw path matches no route, so that `//site/x` or
-`/%73ite/x` cannot bypass a mod routed over `/site`.
+Proxy routes are matched against the path as the client sent it, because that is what the backend
+gets. Mod routes and `ws_route` are matched against the path as sent and against the normalised
+path (the one the static service reads), and the longest prefix over both wins. `//site/x` and
+`/%73ite/x` therefore reach a mod routed over `/site`, also when another route (a mod on `/`, a
+`proxy_pass` on `/`) covers the path as it was sent. A mod route wins over a proxy route that is
+not longer.
+
+A mod placed over part of a proxied prefix gets the spellings Carbon normalises: repeated slashes
+and percent-encoded printable characters. A backend that reads paths more loosely than that (for
+example one that treats `;` specially or decodes `%2f` into a slash) has to check them itself.
 
 A request is a WebSocket upgrade only if `enable_websocket` is set, it asks for the upgrade and a
 `ws_route` covers its path. Any other upgrade request is handled as an ordinary request.
