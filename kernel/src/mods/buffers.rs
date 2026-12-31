@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::rate_limit::client_key;
+
 /// The unit the budget is counted in, in bytes.
 const UNIT: usize = 1024;
-/// One client address may hold this part of the budget (but always one body
+/// One client (`client_key`) may hold this part of the budget (but always one body
 /// of the largest size), so a single slow client cannot take it all.
 const CLIENT_SHARE: usize = 4;
 
@@ -70,6 +72,8 @@ impl Buffers {
             return Ok(None);
         }
         let units = units(bytes);
+        // The share is per client, not per address: see `client_key`
+        let client = client_key(client);
         let permit = self.take(client, units).ok_or(NoRoom)?;
         Ok(Some(Held {
             buffers: Arc::clone(self),

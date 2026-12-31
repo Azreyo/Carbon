@@ -9,8 +9,10 @@
 //! off when it fails for several clients and fails more often than it works.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
+
+use crate::rate_limit::client_key;
 
 /// Failures within `PERIOD` that switch a mod off.
 const MAX_FAILURES: usize = 5;
@@ -179,18 +181,6 @@ impl Default for Supervisor {
             },
             clients: HashMap::new(),
         }
-    }
-}
-
-/// Whose failures are counted together: one IPv4 address, or one IPv6
-/// network of 64 bits, which is what a single host is given.
-fn client_key(client: IpAddr) -> IpAddr {
-    match client.to_canonical() {
-        IpAddr::V6(address) => {
-            let network = u128::from(address) & !u128::from(u64::MAX);
-            IpAddr::V6(Ipv6Addr::from(network))
-        }
-        v4 => v4,
     }
 }
 

@@ -83,7 +83,8 @@ files in the web root, the log directory and the TLS key in its memory.
 
 Request paths are normalised and then opened with `openat2(RESOLVE_BENEATH)` relative to the web
 root. Where `openat2` is missing or forbidden, the path is opened one name at a time without
-following any symbolic link. Neither `..` segments nor symlinks lead outside the web root. File
+following any symbolic link. Neither `..` segments nor symlinks lead outside the web root. Files and directories whose name
+starts with a dot are not served, except below `/.well-known/`. File
 data held in memory is limited to 128 MiB in total, whatever clients request and however slowly
 they read; a file that does not fit is sent from disk. Only `GET` and `HEAD` are served; other methods get `405`
 and a request that announces a body gets `400`, and in both cases the connection is closed.
@@ -111,7 +112,7 @@ list. HTTP/2 is offered only over TLS, through ALPN.
 
 ### Rate limiting
 
-Requests are counted per client address in a 60-second window. The limit is computed at startup
+Requests are counted per client address (per network of 64 bits for IPv6) in a 60-second window. The limit is computed at startup
 from the CPU count, memory and `max_connections`, lies between 200 and 10,000, and is written to
 the log. Clients over it receive `429` with `Retry-After: 60`. A WebSocket message counts as a
 request; over the limit the connection is closed with code 1008. The counters live in a table of

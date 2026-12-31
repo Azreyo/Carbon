@@ -108,6 +108,7 @@ fn run(config: config::Config, config_path: &Path) -> ExitCode {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
 
     warn_about_root();
+    raise_descriptor_limit(config.max_connections);
     // Everything that needs the whole operating system is done. From here
     // on, and before the first thread, the first listener and the first
     // instruction of a mod, the kernel keeps only what serving needs.
@@ -199,6 +200,48 @@ fn warn_about_root() {
             Category::Security,
             "Running as root: the server keeps the rights of root while it serves. Start it \
              as a user of its own; a port below 1024 needs only CAP_NET_BIND_SERVICE"
+        );
+    }
+}
+
+/// File descriptors one connection can need: its socket, and the file it
+/// is sent or the connection to its backend.
+const DESCRIPTORS_PER_CONNECTION: u64 = 2;
+/// Descriptors that belong to no connection: listeners, the log file, the
+/// web root, the runtime's own.
+const OTHER_DESCRIPTORS: u64 = 64;
+
+/// Makes room for `max_connections`. A shell starts a program with a limit
+/// of 1024 open files as a rule, less than the default `max_connections`
+/// needs; at the limit new connections fail in `accept` and files cannot be
+/// opened, long before `max_connections` is reached. The limit the process
+/// may give itself (the hard limit) is not touched.
+fn raise_descriptor_limit(max_connections: usize) {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    let needed = u64::try_from(max_connections)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(DESCRIPTORS_PER_CONNECTION)
+        .saturating_add(OTHER_DESCRIPTORS);
+    let mut limit = getrlimit(Resource::Nofile);
+    // `None` is "no limit"
+    let Some(current) = limit.current.filter(|current| *current < needed) else {
+        return;
+    };
+    let reachable = limit.maximum.map_or(needed, |most| needed.min(most));
+    if reachable > current {
+        limit.current = Some(reachable);
+        if setrlimit(Resource::Nofile, limit).is_ok() && reachable >= needed {
+            return;
+        }
+    }
+    let now = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+    if now < needed {
+        log_warn!(
+            Category::General,
+            "max_connections = {max_connections} can need {needed} open files, the limit of this \
+             process is {now}: connections beyond it will fail. Raise the limit (ulimit -n, \
+             LimitNOFILE) or lower max_connections"
         );
     }
 }

@@ -135,7 +135,7 @@ when no argument is given: the server does not run on defaults.
 | `server_name` | text | `127.0.0.1` | Host used in the HTTPS redirect when the request has no usable `Host` header. The value `Your_domain/IP` prints a warning. |
 | `www_path` | directory | `www` | The web root. It must exist. |
 | `max_threads` | 0 to 2147483647 | `0` | Number of worker threads. 0 means one per CPU available to the process. It does not limit the number of requests in flight. |
-| `max_connections` | 0 to 2147483647 | `1024` | Open connections, HTTP and HTTPS together. 0 is treated as 1. Also an input of the [rate limit](#rate-limit). |
+| `max_connections` | 0 to 2147483647 | `1024` | Open connections, HTTP and HTTPS together. 0 is treated as 1. Also an input of the [rate limit](#rate-limit). At startup the server raises its limit of open files to twice this number plus 64, as far as the hard limit allows, and logs a warning when that is not enough. |
 | `running` | boolean | `true` | A false value stops the start with an error. |
 | `enable_http2` | boolean | `false` | Offer HTTP/2 over TLS. Requires `use_https`. |
 
@@ -317,6 +317,10 @@ normalisation gets 403. A target with characters outside printable ASCII gets 40
 The client of a request is the address its connection came from. The rate limit, the log, a
 client's share of a mod's buffers and the address a mod is given all use it.
 
+Where something is counted per client (the rate limit, the share of a mod's buffers, a mod's
+failures), an IPv6 client is its network of 64 bits, not its full address: one IPv6 host is given
+such a network and can send from any address in it. The log and mods see the full address.
+
 Behind a proxy every connection comes from the proxy. `trusted_proxy` names such proxies:
 
 ```conf
@@ -350,7 +354,9 @@ The limit is computed once at startup:
 ```
 
 The result is kept between 200 and 10000. CPUs are the online CPUs of the machine and RAM is its
-total memory. The log states the value. The table of counters holds 8192 entries.
+total memory. The log states the value. The table of counters holds 8192 entries. When a part of
+it is full of clients whose window is still running, a new client takes the place of the one that
+has sent the fewest requests, so a client at its limit keeps its count while others come and go.
 
 ### Path normalisation
 
@@ -368,7 +374,8 @@ Percent escapes are decoded once. Runs of slashes are merged.
 ### Static files
 
 A path that ends in `/` serves `index.html` in that directory. A directory named without the
-trailing slash gets 403. There are no directory listings. Hidden files are not treated specially.
+trailing slash gets 403. There are no directory listings. A path through a name that starts with a dot (`/.env`,
+`/.git/config`) gets 404 whether the file exists or not; paths below `/.well-known/` are served.
 
 Files are opened with `openat2` and `RESOLVE_BENEATH`, so symbolic links may not lead outside the
 web root. Where `openat2` is missing (Linux before 5.6) or forbidden (the system call filter of

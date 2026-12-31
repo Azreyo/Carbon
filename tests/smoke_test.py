@@ -399,6 +399,17 @@ check("unsupported HTTP version returns 505", status_of(head) == 505, head[:80])
 head, body = get("/escape.conf")
 if status_of(head) != 404:
     check("symlink escaping the web root is refused", status_of(head) == 403 and b"port" not in body, head[:80])
+head, body = get("/.well-known/acme-challenge/token")
+if status_of(head) == 200:
+    check("a file below /.well-known/ is served", body == b"token\n", body[:80])
+    for hidden in ("/.env", "/.git/config", "/%2eenv", "/.git%2fconfig", "//.env"):
+        head, body = get(hidden)
+        check(f"hidden file {hidden} is not served",
+              status_of(head) in (403, 404) and b"HIDDEN" not in body, head[:80])
+    head, _ = get("/.env")
+    missing, _ = get("/.nothing")
+    check("a hidden file is answered like one that does not exist",
+          status_of(head) == status_of(missing) == 404, (head[:30], missing[:30]))
 head, body = get("/future.txt")
 if status_of(head) != 404:
     check("a file dated after the year 9999 is served, without Last-Modified",

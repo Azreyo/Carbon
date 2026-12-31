@@ -117,6 +117,17 @@ pub fn sanitize_url(path: &str) -> Option<String> {
     Some(sanitized)
 }
 
+/// Whether a path below the web root leads through a name that starts with
+/// a dot. Such files get into a web root by accident and are not meant for
+/// visitors: `.git`, `.env`, `.htpasswd`, what editors leave behind. They
+/// are answered like files that do not exist. `/.well-known/` is the one
+/// place clients are meant to ask for (RFC 8615; certificate renewal).
+fn is_hidden(relative: &str) -> bool {
+    let mut names = relative.split('/');
+    let first = names.next().unwrap_or("");
+    (first.starts_with('.') && first != ".well-known") || names.any(|name| name.starts_with('.'))
+}
+
 fn errno_status(err: Errno) -> StatusCode {
     match err {
         Errno::ACCESS | Errno::PERM | Errno::LOOP | Errno::XDEV => StatusCode::FORBIDDEN,
@@ -191,6 +202,9 @@ impl StaticFiles {
         }
         if self.root.as_os_str().len() + 1 + relative.len() >= MAX_PATH {
             return Err(StatusCode::URI_TOO_LONG);
+        }
+        if is_hidden(&relative) {
+            return Err(StatusCode::NOT_FOUND);
         }
 
         // NONBLOCK so that a FIFO in the web root cannot hang the open
@@ -654,6 +668,43 @@ mod tests {
         drop(a);
         assert_eq!(files.cache.budget().used(), 0);
         assert!(matches!(load("/b.bin").await, Source::Cached(_)));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_files_are_not_found() {
+        let dir = scratch_root("hidden");
+        let www = dir.join("www");
+        std::fs::create_dir_all(www.join(".git")).unwrap();
+        std::fs::create_dir_all(www.join(".well-known/acme-challenge")).unwrap();
+        std::fs::create_dir_all(www.join("sub/.well-known")).unwrap();
+        std::fs::write(www.join(".git/config"), "secret").unwrap();
+        std::fs::write(www.join(".env"), "secret").unwrap();
+        std::fs::write(www.join("sub/.htpasswd"), "secret").unwrap();
+        std::fs::write(www.join("sub/.well-known/x"), "secret").unwrap();
+        std::fs::write(www.join(".well-known/acme-challenge/token"), "token").unwrap();
+        std::fs::write(www.join(".well-known/.hidden"), "secret").unwrap();
+        std::fs::write(www.join("a.b"), "plain").unwrap();
+        let files = StaticFiles::new(www.to_str().unwrap()).unwrap();
+
+        for hidden in [
+            "/.git/config",
+            "/.env",
+            "/sub/.htpasswd",
+            "/sub/.well-known/x",
+            "/.well-known/.hidden",
+        ] {
+            assert_eq!(
+                files.open(hidden).unwrap_err(),
+                StatusCode::NOT_FOUND,
+                "{hidden}"
+            );
+        }
+        // The same answer as for a file that is not there
+        assert_eq!(files.open("/.missing").unwrap_err(), StatusCode::NOT_FOUND);
+        assert!(files.open("/.well-known/acme-challenge/token").is_ok());
+        assert!(files.open("/a.b").is_ok());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

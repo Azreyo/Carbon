@@ -31,6 +31,11 @@ echo "subdir index" > "$RUN_DIR/www/subdir/index.html"
 echo "plus" > "$RUN_DIR/www/a+b.txt"
 # Symlink pointing outside the web root must not be served
 ln -s "$ROOT/server.conf" "$RUN_DIR/www/escape.conf"
+# Hidden files are not served, except below /.well-known/
+mkdir -p "$RUN_DIR/www/.git" "$RUN_DIR/www/.well-known/acme-challenge"
+echo "HIDDEN" > "$RUN_DIR/www/.env"
+echo "HIDDEN" > "$RUN_DIR/www/.git/config"
+echo "token" > "$RUN_DIR/www/.well-known/acme-challenge/token"
 # A file dated after the year 9999, which no HTTP date can name. Only where
 # the file system keeps such a date (tmpfs does, ext4 does not).
 echo "far" > "$RUN_DIR/www/future.txt"
@@ -78,8 +83,11 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
+# Started with the limit of open files a login shell gives (1024 or less),
+# which is too low for max_connections = 1024: the server has to raise it.
+# The subshell becomes the server, so $! is the server.
 # shellcheck disable=SC2086  # the wrapper is a command line, split on purpose
-$WRAPPER "$SERVER" server.conf > server.out 2>&1 &
+( ulimit -Sn 512 2>/dev/null; exec $WRAPPER "$SERVER" server.conf ) > server.out 2>&1 &
 SERVER_PID=$!
 
 # Wait for the listener (a server under valgrind takes several seconds)
@@ -89,6 +97,16 @@ for _ in $(seq 1 300); do
 done
 
 status=0
+# 1024 connections with two descriptors each, and 64 besides
+open_files="$(awk '/^Max open files/ { print $4 }' "/proc/$SERVER_PID/limits" 2>/dev/null)"
+if [ -z "$WRAPPER" ] && [ "$(ulimit -Hn)" != unlimited ] && [ "$(ulimit -Hn)" -ge 2112 ]; then
+    if [ "${open_files:-0}" = unlimited ] || [ "${open_files:-0}" -ge 2112 ]; then
+        echo "[PASS] the limit of open files is raised to what max_connections needs"
+    else
+        echo "[FAIL] the limit of open files is raised to what max_connections needs -- $open_files"
+        status=1
+    fi
+fi
 if [ "$MODE" = stress ]; then
     # Memory use is only meaningful for a plain build: sanitizers and valgrind
     # keep freed memory in quarantine.

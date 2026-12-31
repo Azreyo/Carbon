@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,21 @@ const PROBES: usize = 16;
 pub const SLOTS: usize = SHARDS * SLOTS_PER_SHARD;
 
 const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+
+/// Who counts as one client wherever something is counted per client: one
+/// IPv4 address, or one IPv6 network of 64 bits. A single IPv6 host is given
+/// such a network and can use any address in it, so a limit per full address
+/// would be no limit for it.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    // An IPv4 client on a dual-stack socket is the same client.
+    match ip.to_canonical() {
+        IpAddr::V6(address) => {
+            let network = u128::from(address) & !u128::from(u64::MAX);
+            IpAddr::V6(Ipv6Addr::from(network))
+        }
+        v4 => v4,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -67,8 +82,7 @@ impl RateLimiter {
     }
 
     fn check_at(&self, ip: IpAddr, now: Instant) -> bool {
-        // An IPv4 client on a dual-stack socket is the same client.
-        let ip = ip.to_canonical();
+        let ip = client_key(ip);
         let hash = self.hasher.hash_one(ip) as usize;
         let mut slots = self.shards[hash % SHARDS]
             .lock()
@@ -76,9 +90,12 @@ impl RateLimiter {
         let start = hash / SHARDS;
 
         // Where a new entry goes: a free or expired slot if there is one,
-        // otherwise the slot whose window is closest to running out.
+        // otherwise the slot of the client that has asked for the least,
+        // and of those the one whose window is closest to running out. A
+        // client near or over its limit is the last to lose its count, so
+        // it cannot get a fresh one by sending requests from many addresses.
         let mut free = None;
-        let mut oldest: Option<(usize, Instant)> = None;
+        let mut least: Option<(usize, u32, Instant)> = None;
 
         for i in 0..PROBES {
             let index = start.wrapping_add(i) % SLOTS_PER_SHARD;
@@ -99,15 +116,15 @@ impl RateLimiter {
                     return allowed;
                 }
                 Some(e) => {
-                    if oldest.is_none_or(|(_, start)| e.start < start) {
-                        oldest = Some((index, e.start));
+                    if least.is_none_or(|(_, count, start)| (e.count, e.start) < (count, start)) {
+                        least = Some((index, e.count, e.start));
                     }
                 }
             }
         }
 
         // PROBES > 0, so one of the two is always set.
-        if let Some(index) = free.or(oldest.map(|(index, _)| index)) {
+        if let Some(index) = free.or(least.map(|(index, ..)| index)) {
             slots[index] = Some(Entry {
                 ip,
                 start: now,
@@ -222,6 +239,33 @@ mod tests {
         let mapped = IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped());
         assert!(limiter.check_at(mapped, now));
         assert!(!limiter.check_at(v4(0x0a00_0001), now));
+    }
+
+    #[test]
+    fn an_ipv6_network_of_64_bits_is_one_client() {
+        let limiter = RateLimiter::with_limit(2);
+        let now = Instant::now();
+        let host = |network: u16, n: u16| IpAddr::from([0x2001, 0xdb8, 0, network, 0, 0, 0, n]);
+        assert!(limiter.check_at(host(1, 1), now));
+        assert!(limiter.check_at(host(1, 2), now));
+        assert!(!limiter.check_at(host(1, 3), now));
+        assert!(limiter.check_at(host(2, 1), now));
+    }
+
+    #[test]
+    fn a_client_over_its_limit_is_not_forgotten_for_new_addresses() {
+        let limiter = RateLimiter::with_limit(3);
+        let now = Instant::now();
+        let busy = v4(0xc000_0201);
+        for _ in 0..3 {
+            assert!(limiter.check_at(busy, now));
+        }
+        assert!(!limiter.check_at(busy, now));
+        // Far more addresses than the table holds, each with one request
+        for n in 0..SLOTS as u32 * 8 {
+            limiter.check_at(v4(0x0a00_0000 + n), now + Duration::from_nanos(n.into()));
+        }
+        assert!(!limiter.check_at(busy, now + Duration::from_secs(1)));
     }
 
     #[test]
