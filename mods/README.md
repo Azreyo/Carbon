@@ -139,7 +139,9 @@ Request bodies being read and response bodies that clients have not taken yet
 are kernel memory, outside the mod's own. `mod_buffer_limit` is the most of it
 one mod may have in use. A request that does not fit gets 503 with
 `Retry-After: 1`. One client address gets at most a quarter of the budget (but
-always one body of the largest size), so one slow client cannot use it up.
+always one body of the largest size), so one slow client cannot use it up. A
+response counts from the moment the mod returns. While the mod still writes it,
+it is bounded by `mod_max_response` for each instance.
 
 ### Instances
 
@@ -342,7 +344,10 @@ not counted. A request that uses more than the limit is stopped with 504 at the
 next pause, so about 1 ms late. One long step that cannot be paused, such as
 filling a large block of memory, is charged in full when it ends.
 
-Starting an instance, including `carbon_init`, may use ten times the limit.
+Starting an instance, including `carbon_init`, may use ten times the limit. An
+instance that was refused memory is replaced after the request, so a mod that
+runs into `mod_memory_limit` on every request can cost eleven times the limit
+for each.
 
 ## Failures
 
@@ -494,8 +499,9 @@ All copy and write functions return -1 for a buffer outside the memory.
 
 Reserved response headers: `Content-Length`, `Transfer-Encoding`, `Connection`,
 `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Proxy-Connection`, `Date`,
-`Strict-Transport-Security` (it holds for the whole host, so it is the
-server's to set).
+and those that hold for the whole host and not only for the mod's routes:
+`Strict-Transport-Security`, `Alt-Svc`, `Clear-Site-Data`, `NEL`, `Report-To`,
+`Service-Worker-Allowed`.
 
 A line a mod writes to the log starts with `[<name>] says:`. Lines about a mod
 that do not have `says:` come from the kernel.

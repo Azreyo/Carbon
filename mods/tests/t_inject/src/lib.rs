@@ -22,7 +22,7 @@ fn log(level: i32, text: &str) -> i32 {
     unsafe { sys::log(level, text.as_ptr(), text.len()) }
 }
 
-const RESERVED: [&str; 12] = [
+const RESERVED: [&str; 17] = [
     "content-length",
     "Content-Length",
     "transfer-encoding",
@@ -35,6 +35,11 @@ const RESERVED: [&str; 12] = [
     "date",
     "strict-transport-security",
     "Strict-Transport-Security",
+    "alt-svc",
+    "clear-site-data",
+    "nel",
+    "report-to",
+    "Service-Worker-Allowed",
 ];
 
 fn serve(request: &Request, response: &mut Response) -> Reply {

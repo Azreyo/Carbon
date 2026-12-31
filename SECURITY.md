@@ -195,8 +195,14 @@ filesystem.
 ## What a mod can and cannot do
 
 A mod **cannot** open files or sockets, make system calls, run programs, start threads, read the
-memory of the kernel or of another mod, or set `Strict-Transport-Security` and the headers that
-frame the response.
+memory of the kernel or of another mod, or set the headers that frame the response and those that
+hold for the whole host (`Strict-Transport-Security`, `Alt-Svc`, `Clear-Site-Data`, `NEL`,
+`Report-To`, `Service-Worker-Allowed`).
+
+To a browser all mods and files of one host are the same site. A page from one mod can send
+requests to the others with the visitor's cookies and read the answers, and any mod can set
+cookies for the whole host. Mods that must not trust each other's pages need host names of their
+own.
 
 A mod **can**, for the requests routed to it:
 

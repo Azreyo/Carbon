@@ -424,8 +424,16 @@ fn reserved_header(name: &HeaderName) -> bool {
             | "trailer"
             | "proxy-connection"
             | "date"
-            // Its effect covers the whole host, not only the mod's routes
+            // Their effect covers the whole host, not only the mod's routes:
+            // how browsers connect to it and where else they may find it,
+            // what they have stored for it, where they report its errors to,
+            // and a script that answers for paths above its own
             | "strict-transport-security"
+            | "alt-svc"
+            | "clear-site-data"
+            | "nel"
+            | "report-to"
+            | "service-worker-allowed"
     )
 }
 

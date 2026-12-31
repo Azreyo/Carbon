@@ -690,7 +690,7 @@ def test_inject():
     report = dict(line.rsplit("=", 1) for line in body.decode().split("\n") if "=" in line)
     wrong = {k: v for k, v in report.items() if v != "-4"}
     check("inject: CR, LF, NUL, bad names, reserved headers and bad statuses get -4",
-          len(report) == 25 and not wrong, f"{len(report)} results, not -4: {wrong}")
+          len(report) == 30 and not wrong, f"{len(report)} results, not -4: {wrong}")
     check("inject: exactly one response comes back, with status 200",
           data.count(b"HTTP/1.1 ") == 1 and lines[0].startswith(b"http/1.1 200"), head)
     check("inject: no injected header",
