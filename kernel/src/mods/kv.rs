@@ -16,8 +16,15 @@ use std::time::{Duration, Instant};
 pub const MAX_KEY: usize = 256;
 /// Longest value, in bytes.
 pub const MAX_VALUE: usize = 64 * 1024;
-/// What an entry costs beyond its key and its value.
-const ENTRY_COST: usize = 96;
+/// What an entry costs beyond its key and its value: its place in the two
+/// indexes and the bookkeeping of its two allocations. Rounded up, so that
+/// the limit of a store is about the memory it really takes.
+const ENTRY_COST: usize = 200;
+/// Expired entries dropped in one go. The rest wait for the next call, or
+/// for a writer that needs their room: an hour's worth of entries that all
+/// expire in the same moment must not be dropped in one piece while every
+/// instance of the mod waits for the lock.
+const EXPIRE_STEP: usize = 256;
 
 /// Why the store did not do what was asked.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,10 +80,13 @@ impl Inner {
         true
     }
 
-    /// Drops what has expired. Each entry is dropped once, so this costs a
-    /// writer no more than the writes that made the entries.
-    fn expire(&mut self, now: Instant) {
-        while let Some((expires, _)) = self.expiring.first()
+    /// Drops some of what has expired, at most `EXPIRE_STEP` entries, and
+    /// says whether it dropped any. What stays is not found by readers
+    /// (`live`) and goes in a later call.
+    fn expire(&mut self, now: Instant) -> bool {
+        let mut dropped = 0;
+        while dropped < EXPIRE_STEP
+            && let Some((expires, _)) = self.expiring.first()
             && *expires <= now
         {
             if let Some((_, key)) = self.expiring.pop_first()
@@ -84,7 +94,9 @@ impl Inner {
             {
                 self.used -= cost(&key, &entry.value);
             }
+            dropped += 1;
         }
+        dropped > 0
     }
 
     /// The entry, unless it has expired.
@@ -97,13 +109,21 @@ impl Inner {
     fn put(
         &mut self,
         limit: usize,
+        now: Instant,
         key: &[u8],
         value: &[u8],
         expires: Option<Instant>,
     ) -> Result<(), KvError> {
-        let old = self.entries.get(key).map_or(0, |old| cost(key, &old.value));
-        if self.used - old + cost(key, value) > limit {
-            return Err(KvError::Limit);
+        // Room that expired entries still hold is taken from them first, as
+        // much as this entry needs
+        loop {
+            let old = self.entries.get(key).map_or(0, |old| cost(key, &old.value));
+            if self.used - old + cost(key, value) <= limit {
+                break;
+            }
+            if !self.expire(now) {
+                return Err(KvError::Limit);
+            }
         }
         self.remove(key);
         let key: Arc<[u8]> = key.into();
@@ -159,7 +179,7 @@ impl Kv {
         let mut inner = self.lock();
         inner.expire(now);
         let expires = ttl.and_then(|ttl| now.checked_add(ttl));
-        inner.put(self.limit, key, value, expires)
+        inner.put(self.limit, now, key, value, expires)
     }
 
     /// Removes a key. Says whether it was there.
@@ -168,9 +188,16 @@ impl Kv {
     }
 
     fn delete_at(&self, now: Instant, key: &[u8]) -> bool {
+        // No such key can be there, and looking for it would mean reading
+        // through all of it while the store is locked
+        if check_key(key).is_err() {
+            return false;
+        }
         let mut inner = self.lock();
         inner.expire(now);
-        inner.remove(key)
+        // Expired but not dropped yet: gone as far as anyone can tell
+        let live = inner.live(key, now).is_some();
+        inner.remove(key) && live
     }
 
     /// Adds to the number a key holds and returns the sum. A key that is not
@@ -203,7 +230,7 @@ impl Kv {
         };
         let sum = current.checked_add(delta).ok_or(KvError::NotANumber)?;
         // As text, so that the mod reads the same value it would have set
-        inner.put(self.limit, key, sum.to_string().as_bytes(), expires)?;
+        inner.put(self.limit, now, key, sum.to_string().as_bytes(), expires)?;
         Ok(sum)
     }
 
@@ -340,6 +367,57 @@ mod tests {
         let later = start + Duration::from_secs(1);
         kv.set_at(later, b"k3", b"", ttl).unwrap();
         assert_eq!(kv.used(), ENTRY_COST + 2);
+    }
+
+    #[test]
+    fn many_entries_that_expire_at_once_go_in_steps() {
+        let kv = Kv::new(1 << 20);
+        let now = Instant::now();
+        let ttl = Some(Duration::from_secs(1));
+        let count = EXPIRE_STEP * 4;
+        for n in 0..count {
+            kv.set_at(now, format!("k{n}").as_bytes(), b"v", ttl)
+                .unwrap();
+        }
+        kv.set_at(now, b"stays", b"v", None).unwrap();
+        let later = now + Duration::from_secs(2);
+        // One call drops one step of them; none of them is found any more
+        assert!(!kv.delete_at(later, b"k0"));
+        assert_eq!(kv.lock().entries.len(), count + 1 - EXPIRE_STEP);
+        for n in 0..count {
+            assert_eq!(value(&kv, later, &format!("k{n}")), None);
+        }
+        assert_eq!(value(&kv, later, "stays").as_deref(), Some("v"));
+        // A key that expired and is still there is not "deleted"
+        assert!(!kv.delete_at(later, format!("k{}", count - 1).as_bytes()));
+    }
+
+    #[test]
+    fn a_writer_takes_the_room_of_expired_entries_it_needs() {
+        let value = vec![b'v'; 1000];
+        let each = cost(b"k000", &value);
+        let kv = Kv::new(each * EXPIRE_STEP * 3);
+        let now = Instant::now();
+        for n in 0..EXPIRE_STEP * 3 {
+            let key = format!("k{n:03}");
+            kv.set_at(now, key.as_bytes(), &value, Some(Duration::from_secs(1)))
+                .unwrap();
+        }
+        assert_eq!(kv.set_at(now, b"more", &value, None), Err(KvError::Limit));
+        let later = now + Duration::from_secs(2);
+        // More than one step is needed for this one
+        let big = vec![b'b'; MAX_VALUE];
+        assert!(kv.set_at(later, b"big", &big, None).is_ok());
+        assert!(kv.used() <= each * EXPIRE_STEP * 3);
+    }
+
+    #[test]
+    fn a_key_too_long_to_exist_is_not_looked_for() {
+        let kv = Kv::new(1 << 20);
+        let now = Instant::now();
+        assert!(!kv.delete_at(now, &vec![b'k'; MAX_KEY + 1]));
+        assert!(!kv.delete_at(now, &vec![b'k'; 64 << 20]));
+        assert!(!kv.delete_at(now, b""));
     }
 
     #[test]

@@ -247,9 +247,15 @@ def test_headers():
     check("headers: the kernel's ETag and type are kept",
           a.get("ETag") and "text/html" in (a.get("Content-Type") or ""), a.headers)
     a = get("/site/data.txt")
-    check("headers: other files keep the kernel's Cache-Control",
-          a.status == 200 and a.all("Cache-Control") == ["public, max-age=86400"]
+    # The mod may have let this client through and no other: not for a cache
+    # between the server and its clients, unless the mod says so
+    check("headers: a file on a mod's route is not marked for shared caches",
+          a.status == 200 and a.all("Cache-Control") == ["private, max-age=86400"]
           and a.all("X-Served-By") == ["carbon"], a.all("Cache-Control"))
+    b = get("/index.html")
+    check("headers: a file on no mod's route is",
+          b.status == 200 and b.all("Cache-Control") == ["public, max-age=86400"],
+          b.all("Cache-Control"))
     a = request("HEAD", "/site/page.html")
     check("headers: HEAD has the headers and no body",
           a.status == 200 and a.body == b"" and a.get("X-Served-By") == "carbon", a)
@@ -952,7 +958,7 @@ def test_kv():
     a = small("op=fill&k=f")
     count = int(a.split()[0]) if a.split() and a.split()[0].isdigit() else -1
     check("kv: a full store (mod_kv_limit = 64K) refuses more",
-          55 <= count <= 60 and a.endswith("Limit"), a)
+          50 <= count <= 55 and a.endswith("Limit"), a)
     check("kv: ... and drops nothing to make room",
           small("op=get&k=first") == "kept" and small("op=get&k=f000000") == "x" * 1000
           and small(f"op=get&k=f{count - 1:06}") == "x" * 1000)

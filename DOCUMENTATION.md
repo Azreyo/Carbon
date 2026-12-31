@@ -396,6 +396,10 @@ A 200 response carries `Content-Type`, `Content-Length`, `ETag`, `Last-Modified`
 time. A file dated after the year 9999 gets no `Last-Modified`. A request whose `If-None-Match` is
 `*` or contains the current `ETag` gets 304. `If-Modified-Since` and `Range` are not supported.
 
+A file served on the route of a mod, because the mod declined the request or named the file, has
+`Cache-Control: private, max-age=86400`: the mod may have let this client through and not others,
+so caches shared by several clients must not keep it. A mod can set `Cache-Control` itself.
+
 ### MIME types
 
 The type comes from the file extension:

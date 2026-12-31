@@ -906,6 +906,7 @@ impl ModHost {
             Outcome::Decline(draft, _) => {
                 let mut response = serve_declined(kernel, &req).await;
                 blocked(&response, parts.uri.path());
+                not_for_shared_caches(response.headers_mut());
                 apply_headers(response.headers_mut(), draft.headers);
                 response
             }
@@ -913,6 +914,7 @@ impl ModHost {
                 Some(path) => {
                     let mut response = serve_named(kernel, &req, &path, draft.status).await;
                     blocked(&response, &path);
+                    not_for_shared_caches(response.headers_mut());
                     apply_headers(response.headers_mut(), draft.headers);
                     response
                 }
@@ -1441,6 +1443,21 @@ fn respond(draft: ResponseDraft, held: Option<Held>, req: &RequestInfo<'_>) -> R
 
 /// Adds a mod's headers to a response. A name the mod sets replaces the
 /// kernel's value for it; a name the mod sets twice is sent twice.
+/// A file that is sent because a mod let it through may be one the mod let
+/// through for this client only (it checked a cookie, a token, an address).
+/// The kernel cannot tell, so it does not call the file public: a cache
+/// between server and clients would hand it to the next client without
+/// asking the mod. A mod whose files are for everyone sets `Cache-Control`
+/// itself; its headers are applied after this.
+fn not_for_shared_caches(headers: &mut HeaderMap) {
+    if headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400"),
+        );
+    }
+}
+
 fn apply_headers(headers: &mut HeaderMap, from_mod: Vec<(HeaderName, HeaderValue)>) {
     let mut seen: Vec<HeaderName> = Vec::new();
     for (name, value) in from_mod {

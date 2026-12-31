@@ -421,7 +421,7 @@ and `carbon_kv_add`. `mods/counter` is a complete example.
   lifetime together with the value. In `kv_add` the lifetime applies only when
   the call creates the key, so a counter ends a fixed time after its first
   count: that is a count per window of time.
-- A mod's data may take `mod_kv_limit` bytes, counting keys, values and 96
+- A mod's data may take `mod_kv_limit` bytes, counting keys, values and 200
   bytes for each entry. **A full store refuses the write (-3) and drops
   nothing.** The mod makes room by deleting or by giving values a lifetime.
 - The data is in the server's memory. It is gone when the server stops, and

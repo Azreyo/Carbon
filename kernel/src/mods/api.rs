@@ -700,20 +700,20 @@ pub fn link(linker: &mut Linker<ModState>, caps: Caps) -> wasmtime::Result<()> {
                 if state.request.as_ref().is_none_or(|r| r.ws.is_none()) {
                     return E_INVALID;
                 }
-                let valid = match kind {
-                    WS_TEXT => std::str::from_utf8(payload).is_ok(),
-                    WS_BINARY => true,
-                    _ => false,
-                };
-                if !valid {
+                if !matches!(kind, WS_TEXT | WS_BINARY) {
                     return E_INVALID;
                 }
                 let draft = &mut state.response;
-                // The body and the messages of one call share mod_max_response
+                // The body and the messages of one call share mod_max_response.
+                // Checked before the text is: a mod could otherwise have all of
+                // its memory read through as text, call after call.
                 if draft.ws.len() >= MAX_WS_MESSAGES
                     || draft.body.len() + draft.ws_bytes + payload.len() > state.max_response
                 {
                     return E_LIMIT;
+                }
+                if kind == WS_TEXT && std::str::from_utf8(payload).is_err() {
+                    return E_INVALID;
                 }
                 draft.ws_bytes += payload.len();
                 draft.ws.push((kind, payload.to_vec()));
