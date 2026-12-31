@@ -114,14 +114,18 @@ to 5 seconds for connections to close and then exits.
 - Lines that start with `#` or `;` are comments. Comments cannot follow a value.
 - Single or double quotes around a value are removed.
 - Keys are not case-sensitive.
-- If a key that holds one value appears more than once, the last line wins. `proxy_pass`, `mod`,
-  `mod_route`, `ws_route` and `mod_allow` lines add up.
-- Booleans are true for `true`, `yes`, `on` and `1`, in any case. Every other value is false.
-- Numbers are read from the leading digits of the value. A value without leading digits reads as 0.
-- An unknown key or a line that cannot be split prints a warning and is ignored.
+- A key that holds one value may appear only once; a second line is an error. `proxy_pass`,
+  `upstream`, `trusted_proxy`, `mod`, `mod_route`, `ws_route` and `mod_allow` lines add up.
+  `mod_*` limits, `upstream_policy` and `upstream_check` may appear once without a name and once
+  for each name. `verbose` and `log_mode` are one setting.
+- Booleans are `true`, `yes`, `on`, `1` or `false`, `no`, `off`, `0`, in any case.
+- Numbers are whole numbers in digits, without a suffix unless the key says it takes one.
+- Nothing is guessed. An unknown key, a value that cannot be read, a line that cannot be split,
+  and a carriage return (other than in a CRLF line ending) or NUL byte stop the start, with the
+  line number in the message.
 
-If the configuration file cannot be read, the server prints an error and starts with the default
-configuration.
+A configuration file that cannot be read stops the start. This includes the default `server.conf`
+when no argument is given: the server does not run on defaults.
 
 ### Server
 
@@ -149,7 +153,7 @@ configuration.
 | Key | Values | Default | Meaning |
 |---|---|---|---|
 | `log_file` | file | `log/server.log` | Log file. Its directory is created if needed. An empty value logs to the console only. |
-| `log_mode` | `off`, `classic`, `debug`, `advanced` | `classic` | See [Logging](#10-logging). `0` means `off`. An unrecognised value means `classic`. |
+| `log_mode` | `off`, `classic`, `debug`, `advanced` | `classic` | See [Logging](#10-logging). `0` means `off`. `true`, `yes` and `1` mean `classic`. |
 | `verbose` | boolean | none | Old form of `log_mode`: true is `classic`, false is `off`. |
 
 ### Reverse proxy
@@ -158,7 +162,7 @@ configuration.
 |---|---|---|---|
 | `proxy_pass` | `<prefix> http://host[:port][/path]` | none | A route to a backend. At most 16 lines. The backend port defaults to 80. |
 | `proxy_timeout` | 1 to 3600 | `60` | Seconds. See [Reverse proxy](#6-reverse-proxy). |
-| `proxy_max_body` | 0 to 9223372036854775807 | `10485760` | Largest request body in bytes that is forwarded. |
+| `proxy_max_body` | 0 to 9223372036854775807 | `10485760` | Largest request body in bytes that is forwarded. No suffix. |
 | `trusted_proxy` | `<address> [<address> ...]` | none | Proxies in front of this server whose `X-Forwarded-For` names the client. Lines add up. At most 16 addresses. See [Client address](#client-address). |
 
 In a `proxy_pass` line the prefix starts with `/`, is at most 127 bytes and contains no `?` or
@@ -224,8 +228,10 @@ The following stop the server from starting.
 
 - `running` is false.
 - `enable_http2` is set without `use_https`.
-- A number is out of the range given above. For numeric keys outside the `mod_*` group, only the
-  last value of a key is checked. Every `mod_*` line is checked.
+- The configuration file cannot be read.
+- A key is unknown, a key that holds one value is given twice, or a boolean, a number or a
+  `log_mode` cannot be read.
+- A number is not a whole number or is out of the range given above.
 - `sandbox` has a value other than those listed.
 - A `proxy_pass` line is malformed, or there are more than 16.
 - An `upstream` line is malformed or names no backend, or there are more than 16 groups or more
@@ -248,8 +254,9 @@ The following stop the server from starting.
 Lines about mods may appear in any order. A mod without a `mod_route` or `ws_route` prints a
 warning.
 
-The start also fails if the web root is not an accessible directory, the certificate or key cannot
-be used, a proxy backend name has no IPv4 address, a mod cannot be loaded or started, a port cannot
+The start also fails if the web root is not an accessible directory, the configuration file, the
+private key, the log file or the log directory is inside the web root (where the server would hand
+them out), the certificate or key cannot be used, a proxy backend name has no IPv4 address, a mod cannot be loaded or started, a port cannot
 be bound, or `sandbox = required` cannot be met.
 
 The file `server.conf` in the repository root is a sample.
@@ -861,7 +868,9 @@ the configuration from environment variables.
 | `KEEP_CONFIG` | `true` keeps an existing configuration file instead of generating one |
 
 Every `*.conf` file in `/app/conf.d/` is appended to the generated configuration. This is how mods
-are configured in a container. The image includes `/app/mods/hello.wasm`,
+are configured in a container. A fragment cannot set a key again that the generated configuration
+already has; use the variable for it. The entrypoint refuses a boolean variable that is neither
+true nor false, a numeric variable that is not a number, and any value with a line break. The image includes `/app/mods/hello.wasm`,
 `/app/mods/headers.wasm` and `/app/mods/ws_echo.wasm`.
 
 ```sh

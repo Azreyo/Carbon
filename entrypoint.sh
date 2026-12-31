@@ -8,20 +8,55 @@ CONFIG_FILE="/app/server.conf"
 FRAGMENT_DIR="/app/conf.d"
 FRAGMENTS=""
 
-# Helper: normalize boolean env vars (true/false/yes/no/1/0 -> true/false)
+# Helper: normalize boolean env vars (true/false/yes/no/on/off/1/0 -> true/false).
+# Anything else stops the start: a typo must not switch a setting off.
 normalize_bool() {
-    case "$(echo "$1" | tr '[:upper:]' '[:lower:]')" in
+    case "$(echo "$2" | tr '[:upper:]' '[:lower:]')" in
         true|yes|on|1) echo "true" ;;
-        *) echo "false" ;;
+        false|no|off|0) echo "false" ;;
+        *)
+            echo "ERROR: $1 must be true or false, not '$2'" >&2
+            exit 1
+            ;;
     esac
 }
 
 # Normalize environment variables
-USE_HTTPS=$(normalize_bool "${USE_HTTPS:-false}")
-ENABLE_HTTP2=$(normalize_bool "${ENABLE_HTTP2:-false}")
-ENABLE_WEBSOCKET=$(normalize_bool "${ENABLE_WEBSOCKET:-false}")
-WS_ECHO=$(normalize_bool "${WS_ECHO:-false}")
+USE_HTTPS=$(normalize_bool USE_HTTPS "${USE_HTTPS:-false}")
+ENABLE_HTTP2=$(normalize_bool ENABLE_HTTP2 "${ENABLE_HTTP2:-false}")
+ENABLE_WEBSOCKET=$(normalize_bool ENABLE_WEBSOCKET "${ENABLE_WEBSOCKET:-false}")
+WS_ECHO=$(normalize_bool WS_ECHO "${WS_ECHO:-false}")
 SANDBOX="${SANDBOX:-on}"
+
+# Each of these becomes part of one line of server.conf: a line break would
+# add lines of its own
+validate_values() {
+    CR=$(printf '\r')
+    NL='
+'
+    for name in PORT HTTPS_PORT SERVER_NAME MAX_THREADS MAX_CONNECTIONS LOG_MODE \
+        SSL_CERT_PATH SSL_KEY_PATH PROXY_TIMEOUT PROXY_MAX_BODY PROXY_PASS; do
+        # The names are the fixed list above
+        eval "value=\${$name:-}"
+        case "$value" in
+            *"$NL"*|*"$CR"*)
+                echo "ERROR: $name must not contain a line break"
+                exit 1
+                ;;
+        esac
+    done
+
+    for name in PORT HTTPS_PORT MAX_THREADS MAX_CONNECTIONS PROXY_TIMEOUT PROXY_MAX_BODY; do
+        eval "value=\${$name:-}"
+        # Empty means the default
+        case "$value" in
+            *[!0-9]*)
+                echo "ERROR: $name must be a number, not '$value'"
+                exit 1
+                ;;
+        esac
+    done
+}
 
 # Validate configuration constraints
 validate_config() {
@@ -212,6 +247,7 @@ print_banner() {
 # Main entry point
 main() {
     setup_directories
+    validate_values
     validate_config
     generate_config
     validate_ssl

@@ -221,7 +221,8 @@ Alpine. At startup, `entrypoint.sh` generates `server.conf` from these environme
 | `KEEP_CONFIG`      | `false`                  | Set to `true` to use a mounted `/app/server.conf` unchanged |
 
 Every `*.conf` file mounted into `/app/conf.d/` is appended to the generated configuration; this
-is how mods are configured in a container. The bundled mods are in `/app/mods/` (`hello.wasm`,
+is how mods are configured in a container. A fragment cannot repeat a key the generated
+configuration already sets. The bundled mods are in `/app/mods/` (`hello.wasm`,
 `headers.wasm`, `ws_echo.wasm`).
 
 For HTTPS, mount your certificate and key as shown in the commented lines of `docker-compose.yml`.

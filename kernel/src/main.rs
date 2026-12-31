@@ -39,12 +39,12 @@ fn main() -> ExitCode {
         // The console still gets every line
         eprintln!("Cannot open log file {}: {err}", config.log_file);
     }
-    let code = run(config);
+    let code = run(config, Path::new(&path));
     logging::shutdown();
     code
 }
 
-fn run(config: config::Config) -> ExitCode {
+fn run(config: config::Config, config_path: &Path) -> ExitCode {
     let quiet = config.log_mode == LogMode::Off;
     let static_files = match StaticFiles::new(&config.www_path) {
         Ok(static_files) => static_files,
@@ -63,6 +63,10 @@ fn run(config: config::Config) -> ExitCode {
         "Serving files from {}",
         static_files.root().display()
     );
+    if let Some(message) = config::exposed_file(&config, config_path, static_files.root()) {
+        fatal!(quiet, Category::Security, "{message}");
+        return ExitCode::FAILURE;
+    }
 
     let rate_limiter = RateLimiter::with_max_connections(config.max_connections);
     log_info!(

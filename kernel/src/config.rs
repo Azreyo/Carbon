@@ -1,9 +1,10 @@
-//! server.conf: the same keys, defaults and validation as the C server
-//! (src/config_parser.c, src/server_config.c).
+//! server.conf: the keys and defaults of the C server (src/config_parser.c,
+//! src/server_config.c). Unlike C, anything not understood stops the start.
 
 use crate::mods::api::Caps;
+use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Log verbosity selected with `log_mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,69 +196,126 @@ impl Default for Config {
     }
 }
 
-/// Reads a config file on top of the defaults.
-///
-/// A file that cannot be read is not an error: the defaults are used, as in C.
+/// Reads a config file on top of the defaults. A file that cannot be read is
+/// an error: running on the defaults would drop whatever it was meant to set.
 pub fn load(path: &Path) -> Result<Config, String> {
-    match std::fs::read(path) {
-        Ok(content) => parse(&content),
-        Err(error) => {
-            eprintln!("Error opening config file {}: {error}", path.display());
-            eprintln!("Using default configuration.");
-            Ok(Config::default())
+    let content = std::fs::read(path)
+        .map_err(|error| format!("Cannot read config file {}: {error}", path.display()))?;
+    parse(&content)
+}
+
+/// Says why a file the server must not give out would be given out: the
+/// private key, the config file or the log inside the web root (canonical).
+pub fn exposed_file(config: &Config, config_path: &Path, web_root: &Path) -> Option<String> {
+    // Where a path leads; of a file not there yet, where it would be created
+    let resolve = |path: &Path| -> Option<PathBuf> {
+        if let Ok(found) = std::fs::canonicalize(path) {
+            return Some(found);
         }
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        Some(std::fs::canonicalize(dir).ok()?.join(path.file_name()?))
+    };
+    let mut files = vec![
+        ("the config file", config_path),
+        ("the TLS private key", Path::new(&config.ssl_key_path)),
+    ];
+    if !config.log_file.is_empty() {
+        let log = Path::new(&config.log_file);
+        files.push(("the log file", log));
+        let dir = log.parent().filter(|dir| !dir.as_os_str().is_empty());
+        files.push(("the log directory", dir.unwrap_or(Path::new("."))));
+    }
+    files.into_iter().find_map(|(what, path)| {
+        let found = resolve(path)?;
+        found.starts_with(web_root).then(|| {
+            format!(
+                "{what} {} is inside the web root {}, where anyone could download it",
+                found.display(),
+                web_root.display()
+            )
+        })
+    })
+}
+
+/// The keys that name one thing each time and may be repeated.
+const LIST_KEYS: [&str; 7] = [
+    "proxy_pass",
+    "upstream",
+    "trusted_proxy",
+    "mod",
+    "mod_route",
+    "ws_route",
+    "mod_allow",
+];
+
+/// What a line sets, if a later line setting it again would replace it.
+/// `mod_*` limits and upstream options are set once per mod or group, and
+/// once for all of them.
+fn setting(key: &str, value: &str) -> Option<String> {
+    if LIST_KEYS.contains(&key) {
+        return None;
+    }
+    let scoped = key.starts_with("mod_") || key.starts_with("upstream_");
+    Some(match two_words(value) {
+        Some((name, _)) if scoped => format!("{key} {name}"),
+        // The old name of the same setting
+        _ if key == "verbose" => "log_mode".into(),
+        _ => key.into(),
+    })
+}
+
+/// Added to the error for a value that looks like it carries a comment.
+fn comment_hint(value: &str) -> &'static str {
+    if value.contains(['#', ';']) {
+        " (comments must be on their own line)"
+    } else {
+        ""
     }
 }
 
-/// A numeric setting as written, with its line. Only the value that survives to
-/// the end of the file is range checked, so a later line can correct it.
-#[derive(Clone, Copy)]
-struct Number {
-    key: &'static str,
-    value: i64,
+/// Reads a whole number; nothing may follow the digits.
+fn parse_number<T: TryFrom<i64>>(
+    key: &str,
+    value: &str,
     line: usize,
+    min: i64,
+    max: i64,
+) -> Result<T, String> {
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|number| (min..=max).contains(number))
+        .and_then(|number| T::try_from(number).ok())
+        .ok_or_else(|| {
+            format!(
+                "{key} on line {line} must be a whole number between {min} and {max} \
+                 (digits only, no suffix), not '{value}'{}",
+                comment_hint(value)
+            )
+        })
 }
 
-impl Number {
-    fn new(key: &'static str) -> Self {
-        Number {
-            key,
-            value: 0,
-            line: 0,
-        }
-    }
-
-    fn set(&mut self, text: &str, line: usize) {
-        self.value = leading_int(text);
-        self.line = line;
-    }
-
-    /// Overwrites `target` if the key was present in the file.
-    fn apply<T: TryFrom<i64>>(self, target: &mut T, min: i64, max: i64) -> Result<(), String> {
-        if self.line == 0 {
-            return Ok(());
-        }
-        match T::try_from(self.value) {
-            Ok(value) if (min..=max).contains(&self.value) => {
-                *target = value;
-                Ok(())
-            }
-            _ => Err(format!(
-                "{} on line {} must be between {min} and {max}",
-                self.key, self.line
-            )),
-        }
+fn parse_bool(key: &str, value: &str, line: usize) -> Result<bool, String> {
+    let is = |words: [&str; 4]| words.iter().any(|word| value.eq_ignore_ascii_case(word));
+    if is(["true", "yes", "on", "1"]) {
+        Ok(true)
+    } else if is(["false", "no", "off", "0"]) {
+        Ok(false)
+    } else {
+        Err(format!(
+            "{key} on line {line} must be true, yes, on, 1, false, no, off or 0, not '{value}'{}",
+            comment_hint(value)
+        ))
     }
 }
 
 fn parse(content: &[u8]) -> Result<Config, String> {
     let mut config = Config::default();
-    let mut port = Number::new("port");
-    let mut https_port = Number::new("https_port");
-    let mut max_threads = Number::new("max_threads");
-    let mut max_connections = Number::new("max_connections");
-    let mut proxy_timeout = Number::new("proxy_timeout");
-    let mut proxy_max_body = Number::new("proxy_max_body");
+    // The line each setting was made on
+    let mut seen: HashMap<String, usize> = HashMap::new();
     // Lines about mods refer to each other by name and may come in any order,
     // so they are kept as written and put together after the loop.
     // Whether each proxy_pass line gave a port
@@ -268,34 +326,55 @@ fn parse(content: &[u8]) -> Result<Config, String> {
     let mut mod_allows: Vec<(String, usize)> = Vec::new();
     let mut mod_limits: Vec<(String, String, usize)> = Vec::new();
 
+    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
     for (index, raw) in content.split(|&b| b == b'\n').enumerate() {
         let number = index + 1;
-        // C string handling ends a line at the first CR or NUL.
-        let end = raw.iter().position(|&b| b == b'\r' || b == 0);
-        let text = String::from_utf8_lossy(&raw[..end.unwrap_or(raw.len())]);
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        // What follows one would not be read, whole lines of an old Mac file
+        if raw.iter().any(|&b| b == b'\r' || b == 0) {
+            return Err(format!(
+                "line {number} contains a carriage return or a NUL byte"
+            ));
+        }
+        let text = String::from_utf8_lossy(raw);
         let line = trim(&text);
         if line.is_empty() || line.starts_with(['#', ';']) {
             continue;
         }
 
         let Some((key, value)) = line.split_once('=').or_else(|| line.split_once(' ')) else {
-            eprintln!("Warning: Invalid config line {number}: {line}");
-            continue;
+            return Err(format!(
+                "invalid config line {number} '{line}': expected \"key = value\""
+            ));
         };
         let key = trim(key);
         let value = unquote(trim(value));
+        if key.is_empty() {
+            return Err(format!("invalid config line {number}: no key"));
+        }
         if value.contains(char::REPLACEMENT_CHARACTER) {
             eprintln!("Warning: value of '{key}' on line {number} is not valid UTF-8");
         }
+        let lower = key.to_ascii_lowercase();
+        if let Some(setting) = setting(&lower, value)
+            && let Some(first) = seen.insert(setting.clone(), number)
+        {
+            return Err(format!(
+                "{key} on line {number} sets '{setting}' again, already set on line {first}"
+            ));
+        }
 
-        match key.to_ascii_lowercase().as_str() {
-            "port" => port.set(value, number),
-            "https_port" => https_port.set(value, number),
-            "use_https" => config.use_https = parse_bool(value),
+        let int_max = i64::from(i32::MAX);
+        match lower.as_str() {
+            "port" => config.port = parse_number(&lower, value, number, 1, 65535)?,
+            "https_port" => config.https_port = parse_number(&lower, value, number, 1, 65535)?,
+            "use_https" => config.use_https = parse_bool(&lower, value, number)?,
             "log_file" => config.log_file = value.into(),
-            "max_threads" => max_threads.set(value, number),
+            "max_threads" => {
+                config.max_threads = parse_number(&lower, value, number, 0, int_max)?;
+            }
             "running" => {
-                config.running = parse_bool(value);
+                config.running = parse_bool(&lower, value, number)?;
                 if !config.running {
                     return Err(format!(
                         "running is false on line {number}, cannot run the server"
@@ -312,17 +391,25 @@ fn parse(content: &[u8]) -> Result<Config, String> {
                     );
                 }
             }
-            "log_mode" => config.log_mode = parse_log_mode(value),
+            "log_mode" => {
+                config.log_mode = parse_log_mode(value).ok_or_else(|| {
+                    format!(
+                        "log_mode on line {number} must be off, classic, debug or advanced, \
+                         not '{value}'{}",
+                        comment_hint(value)
+                    )
+                })?;
+            }
             // Backwards compatibility with the old boolean switch.
             "verbose" => {
-                config.log_mode = if parse_bool(value) {
+                config.log_mode = if parse_bool(&lower, value, number)? {
                     LogMode::Classic
                 } else {
                     LogMode::Off
                 };
             }
-            "enable_http2" => config.enable_http2 = parse_bool(value),
-            "enable_websocket" => config.enable_websocket = parse_bool(value),
+            "enable_http2" => config.enable_http2 = parse_bool(&lower, value, number)?,
+            "enable_websocket" => config.enable_websocket = parse_bool(&lower, value, number)?,
             // A typo must not switch the sandbox off
             "sandbox" => {
                 config.sandbox = match value.to_ascii_lowercase().as_str() {
@@ -337,7 +424,9 @@ fn parse(content: &[u8]) -> Result<Config, String> {
                 };
             }
             "www_path" => config.www_path = value.into(),
-            "max_connections" => max_connections.set(value, number),
+            "max_connections" => {
+                config.max_connections = parse_number(&lower, value, number, 0, int_max)?;
+            }
             "ssl_cert_path" => config.ssl_cert_path = value.into(),
             "ssl_key_path" => config.ssl_key_path = value.into(),
             "proxy_pass" => {
@@ -357,11 +446,15 @@ fn parse(content: &[u8]) -> Result<Config, String> {
             }
             "upstream" => add_upstream(&mut config.upstreams, value, number)?,
             "upstream_policy" | "upstream_check" => {
-                upstream_options.push((key.to_ascii_lowercase(), value.into(), number));
+                upstream_options.push((lower, value.into(), number));
             }
             "trusted_proxy" => add_trusted_proxies(&mut config.trusted_proxies, value, number)?,
-            "proxy_timeout" => proxy_timeout.set(value, number),
-            "proxy_max_body" => proxy_max_body.set(value, number),
+            "proxy_timeout" => {
+                config.proxy_timeout = parse_number(&lower, value, number, 1, 3600)?;
+            }
+            "proxy_max_body" => {
+                config.proxy_max_body = parse_number(&lower, value, number, 0, i64::MAX)?;
+            }
             "mod" => {
                 let (name, path) = two_words(value).ok_or_else(|| {
                     format!("invalid mod on line {number}: expected \"<name> <file.wasm>\"")
@@ -390,22 +483,15 @@ fn parse(content: &[u8]) -> Result<Config, String> {
             "mod_memory_limit" | "mod_cpu_ms" | "mod_instances" | "mod_max_requests"
             | "mod_leak_action" | "mod_max_body" | "mod_max_response" | "mod_buffer_limit"
             | "mod_kv_limit" => {
-                mod_limits.push((key.to_ascii_lowercase(), value.into(), number));
+                mod_limits.push((lower, value.into(), number));
             }
-            _ => eprintln!("Warning: Unknown config option '{key}' on line {number}"),
+            _ => return Err(format!("unknown config option '{key}' on line {number}")),
         }
     }
 
     if config.enable_http2 && !config.use_https {
         return Err("enable_http2 requires use_https = true".into());
     }
-    let int_max = i64::from(i32::MAX);
-    proxy_timeout.apply(&mut config.proxy_timeout, 1, 3600)?;
-    proxy_max_body.apply(&mut config.proxy_max_body, 0, i64::MAX)?;
-    port.apply(&mut config.port, 1, 65535)?;
-    https_port.apply(&mut config.https_port, 1, 65535)?;
-    max_threads.apply(&mut config.max_threads, 0, int_max)?;
-    max_connections.apply(&mut config.max_connections, 0, int_max)?;
     finish_upstreams(&mut config, &upstream_options, &proxy_ports)?;
     finish_mods(
         &mut config,
@@ -722,7 +808,12 @@ fn set_mod_limit(
     value: &str,
     line: usize,
 ) -> Result<(), String> {
-    let fail = |expected: &str| Err(format!("{key} on line {line} must be {expected}"));
+    let fail = |expected: &str| {
+        Err(format!(
+            "{key} on line {line} must be {expected}, not '{value}'{}",
+            comment_hint(value)
+        ))
+    };
     let number = |min: u64, max: u64| {
         value
             .parse::<u64>()
@@ -821,40 +912,14 @@ fn unquote(value: &str) -> &str {
     value
 }
 
-/// `strtol` in base 10: leading digits only, 0 if there are none, saturating.
-fn leading_int(text: &str) -> i64 {
-    let text = text.trim_start_matches(is_space);
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    digits
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .fold(0i64, |total, byte| {
-            let digit = i64::from(byte - b'0');
-            let total = total.saturating_mul(10);
-            if negative {
-                total.saturating_sub(digit)
-            } else {
-                total.saturating_add(digit)
-            }
-        })
-}
-
-fn parse_bool(value: &str) -> bool {
-    ["true", "yes", "on", "1"]
-        .iter()
-        .any(|word| value.eq_ignore_ascii_case(word))
-}
-
-/// Anything unrecognised means classic.
-fn parse_log_mode(value: &str) -> LogMode {
+/// The values C knew; anything else it took for classic.
+fn parse_log_mode(value: &str) -> Option<LogMode> {
     match value.to_ascii_lowercase().as_str() {
-        "off" | "0" => LogMode::Off,
-        "debug" => LogMode::Debug,
-        "advanced" => LogMode::Advanced,
-        _ => LogMode::Classic,
+        "off" | "0" => Some(LogMode::Off),
+        "classic" | "true" | "yes" | "1" => Some(LogMode::Classic),
+        "debug" => Some(LogMode::Debug),
+        "advanced" => Some(LogMode::Advanced),
+        _ => None,
     }
 }
 
@@ -1073,13 +1138,88 @@ mod tests {
         assert_eq!(ok("www_path = \"").www_path, "");
         assert_eq!(ok("www_path =").www_path, "");
         assert_eq!(ok("www_path = a=b # c").www_path, "a=b # c");
-        assert_eq!(ok("port = 81\nport = 82").port, 82);
     }
 
     #[test]
-    fn ignored_lines() {
-        let text = "port\nport\t81\nnonsense = 1\n= 5\n";
-        assert_eq!(ok(text), Config::default());
+    fn unknown_keys_and_broken_lines_are_fatal() {
+        for (text, parts) in [
+            ("sandox = required", ["'sandox'", "line 1"]),
+            (
+                "\ntruested_proxy = 10.0.0.1",
+                ["'truested_proxy'", "line 2"],
+            ),
+            ("nonsense = 1", ["'nonsense'", "line 1"]),
+            ("port", ["'port'", "line 1"]),
+            ("\nport\t81", ["invalid config line", "line 2"]),
+            ("= 5", ["invalid config line", "line 1"]),
+            // A CR or NUL would hide the rest of the line
+            (
+                "# old Mac file\rsandbox = required",
+                ["carriage return", "line 1"],
+            ),
+            ("port = 81\0 2", ["NUL", "line 1"]),
+        ] {
+            let error = err(text);
+            assert!(parts.iter().all(|p| error.contains(p)), "{text:?}: {error}");
+        }
+        assert_eq!(ok("\u{feff}# saved with a byte order mark\n").port, 8080);
+        assert_eq!(ok("\u{feff}port = 81\r\n").port, 81);
+    }
+
+    #[test]
+    fn a_setting_given_twice_is_fatal() {
+        for (first, second) in [
+            ("port = 81", "port = 82"),
+            ("sandbox = required", "sandbox = off"),
+            ("sandbox = required", "SANDBOX = required"),
+            ("use_https = true", "use_https = true"),
+            ("https_port = 1", "https_port = 1"),
+            ("log_file = a", "log_file = b"),
+            ("max_threads = 1", "max_threads = 1"),
+            ("running = true", "running = true"),
+            ("server_name = a", "server_name = b"),
+            ("log_mode = off", "log_mode = off"),
+            ("log_mode = off", "verbose = true"),
+            ("enable_http2 = false", "enable_http2 = false"),
+            ("enable_websocket = true", "enable_websocket = false"),
+            ("www_path = a", "www_path = b"),
+            ("max_connections = 1", "max_connections = 2"),
+            ("ssl_cert_path = a", "ssl_cert_path = b"),
+            ("ssl_key_path = a", "ssl_key_path = b"),
+            ("proxy_timeout = 1", "proxy_timeout = 2"),
+            ("proxy_max_body = 1", "proxy_max_body = 2"),
+            ("mod_cpu_ms = 10", "mod_cpu_ms = 20"),
+            ("mod_cpu_ms = a 10", "mod_cpu_ms = a 20"),
+            ("upstream_check = /a", "upstream_check = off"),
+            (
+                "upstream_policy = a round_robin",
+                "upstream_policy = a round_robin",
+            ),
+        ] {
+            let error = err(&format!("{first}\n\n{second}\n"));
+            assert!(
+                error.contains("line 3") && error.contains("line 1"),
+                "{first:?} {second:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_keys_and_scopes_repeat() {
+        let config = ok("mod = a a.wasm\nmod = b b.wasm\n\
+             mod_route = /a a\nmod_route = /b b\n\
+             mod_allow = a ws\nmod_allow = a log\nmod_allow = b ws\n\
+             ws_route = /a a\nws_route = /b b\n\
+             mod_cpu_ms = 10\nmod_cpu_ms = a 20\nmod_cpu_ms = b 30\n\
+             proxy_pass = /x http://u\nproxy_pass = /y http://v\n\
+             upstream = u h1\nupstream = u h2\nupstream = v h3\n\
+             upstream_check = /c\nupstream_check = u /d\nupstream_check = v off\n\
+             trusted_proxy = 10.0.0.1\ntrusted_proxy = 10.0.0.2\n");
+        assert_eq!(config.mods.len(), 2);
+        assert_eq!((config.mod_routes.len(), config.ws_routes.len()), (2, 2));
+        assert_eq!(config.mods[1].limits.cpu_ms, 30);
+        assert_eq!(config.upstreams[0].servers.len(), 2);
+        assert_eq!(config.trusted_proxies.len(), 2);
     }
 
     #[test]
@@ -1094,10 +1234,25 @@ mod tests {
         for word in ["true", "TRUE", "yes", "Yes", "on", "ON", "1"] {
             assert!(ok(&format!("use_https = {word}")).use_https, "{word}");
         }
-        for word in ["false", "no", "off", "0", "2", "enabled", ""] {
-            let text = format!("use_https = true\nuse_https = {word}");
-            assert!(!ok(&text).use_https, "{word}");
+        for word in ["false", "False", "no", "off", "OFF", "0"] {
+            assert!(!ok(&format!("use_https = {word}")).use_https, "{word}");
         }
+        for key in [
+            "use_https",
+            "enable_http2",
+            "enable_websocket",
+            "running",
+            "verbose",
+        ] {
+            for word in ["ture", "2", "enabled", "", "true # secure"] {
+                let error = err(&format!("\n{key} = {word}"));
+                assert!(
+                    error.contains(&format!("{key} on line 2")) && error.contains(word),
+                    "{key} {word:?}: {error}"
+                );
+            }
+        }
+        assert!(err("use_https = true # x").contains("on their own line"));
     }
 
     #[test]
@@ -1111,13 +1266,21 @@ mod tests {
             ("1", LogMode::Classic),
             ("DEBUG", LogMode::Debug),
             ("Advanced", LogMode::Advanced),
-            ("what", LogMode::Classic),
         ];
         for (word, mode) in cases {
             assert_eq!(ok(&format!("log_mode = {word}")).log_mode, mode, "{word}");
         }
         assert_eq!(ok("verbose = on").log_mode, LogMode::Classic);
         assert_eq!(ok("verbose = no").log_mode, LogMode::Off);
+        for text in [
+            "log_mode = xyz",
+            "log_mode =",
+            "log_mode = false",
+            "verbose = ye",
+        ] {
+            let error = err(text);
+            assert!(error.contains("on line 1"), "{text}: {error}");
+        }
     }
 
     #[test]
@@ -1218,22 +1381,36 @@ mod tests {
     }
 
     #[test]
-    fn numbers_read_like_strtol() {
-        assert_eq!(ok("port = 81abc").port, 81);
-        assert_eq!(ok("port = \" +81\"").port, 81);
-        assert_eq!(ok("max_threads = abc").max_threads, 0);
-        assert_eq!(ok("max_connections =").max_connections, 0);
+    fn numbers_are_read_completely() {
+        for key in [
+            "port",
+            "https_port",
+            "max_threads",
+            "max_connections",
+            "proxy_timeout",
+            "proxy_max_body",
+        ] {
+            for word in [
+                "abc", "1k", "10M", "81abc", "", "1 # one", "0x10", "\" 81\"",
+            ] {
+                let error = err(&format!("{key} = {word}"));
+                assert!(
+                    error.contains(&format!("{key} on line 1")),
+                    "{key} {word:?}: {error}"
+                );
+            }
+        }
+        for key in ["mod_cpu_ms", "mod_instances", "mod_max_requests"] {
+            for word in ["abc", "1k", "", "5ms"] {
+                let error = err(&format!("{key} = {word}"));
+                assert!(error.contains(&format!("{key} on line 1")), "{error}");
+            }
+        }
+        assert!(err("proxy_max_body = 99999999999999999999").contains("proxy_max_body"));
+        assert_eq!(ok("port = +81").port, 81);
         assert_eq!(ok("proxy_max_body = 0").proxy_max_body, 0);
-        let huge = ok("proxy_max_body = 99999999999999999999").proxy_max_body;
-        assert_eq!(huge, i64::MAX as u64);
         assert_eq!(ok("proxy_timeout = 1").proxy_timeout, 1);
         assert_eq!(ok("proxy_timeout = 3600").proxy_timeout, 3600);
-    }
-
-    #[test]
-    fn only_the_final_number_is_checked() {
-        assert_eq!(ok("port = 0\nport = 81").port, 81);
-        assert!(err("port = 81\nport = 0").contains("line 2"));
     }
 
     #[test]
@@ -1243,13 +1420,68 @@ mod tests {
     }
 
     #[test]
-    fn load_reads_a_file_and_tolerates_a_missing_one() {
+    fn load_reads_a_file_and_refuses_a_missing_one() {
         let path = std::env::temp_dir().join(format!("carbon-config-{}.conf", std::process::id()));
-        assert_eq!(load(&path), Ok(Config::default()));
+        let missing = load(&path).err().unwrap_or_default();
+        assert!(
+            missing.contains(&path.display().to_string()) && missing.contains("No such file"),
+            "{missing}"
+        );
+        assert!(load(&std::env::temp_dir()).is_err());
         assert!(std::fs::write(&path, "port = 81\n").is_ok());
         let loaded = load(&path);
         assert!(std::fs::remove_file(&path).is_ok());
         assert_eq!(loaded.map(|c| c.port), Ok(81));
+    }
+
+    #[test]
+    fn secrets_inside_the_web_root_are_found() {
+        let base = std::env::temp_dir().join(format!("carbon-exposed-{}", std::process::id()));
+        let root = base.join("www");
+        for dir in ["www/log", "log", "ssl"] {
+            assert!(std::fs::create_dir_all(base.join(dir)).is_ok());
+        }
+        for file in [
+            "server.conf",
+            "ssl/key.pem",
+            "www/server.conf",
+            "www/key.pem",
+        ] {
+            assert!(std::fs::write(base.join(file), "x").is_ok());
+        }
+        let link = base.join("ssl/link.pem");
+        assert!(std::os::unix::fs::symlink(root.join("key.pem"), &link).is_ok());
+        let root = std::fs::canonicalize(&root).unwrap();
+        let text = |path: &str| base.join(path).display().to_string();
+        let check = |conf: &str, key: &str, log: &str| {
+            let config = Config {
+                ssl_key_path: text(key),
+                log_file: if log.is_empty() {
+                    String::new()
+                } else {
+                    text(log)
+                },
+                // The certificate is public
+                ssl_cert_path: text("www/key.pem"),
+                ..Config::default()
+            };
+            exposed_file(&config, &base.join(conf), &root)
+        };
+        assert_eq!(check("server.conf", "ssl/key.pem", "log/a.log"), None);
+        assert_eq!(check("server.conf", "ssl/absent.pem", ""), None);
+        for (conf, key, log, what) in [
+            ("www/server.conf", "ssl/key.pem", "", "the config file"),
+            ("server.conf", "www/key.pem", "", "private key"),
+            ("server.conf", "ssl/link.pem", "", "private key"),
+            ("server.conf", "ssl/../www/key.pem", "", "private key"),
+            ("server.conf", "www/later.pem", "", "private key"),
+            ("server.conf", "ssl/key.pem", "www/a.log", "the log"),
+            ("server.conf", "ssl/key.pem", "www/log/a.log", "the log"),
+        ] {
+            let found = check(conf, key, log).unwrap_or_default();
+            assert!(found.contains(what), "{conf} {key} {log}: {found:?}");
+        }
+        assert!(std::fs::remove_dir_all(&base).is_ok());
     }
 
     #[test]
@@ -1318,7 +1550,7 @@ mod tests {
         assert!(err("mod_leak_action = panic\n").contains("warn or recycle"));
         assert!(err("sandbox = of\n").contains("must be on, off or required"));
         assert_eq!(ok("sandbox = OFF\n").sandbox, Sandbox::Off);
-        assert_eq!(ok("sandbox = off\nsandbox = yes\n").sandbox, Sandbox::On);
+        assert_eq!(ok("sandbox = yes\n").sandbox, Sandbox::On);
         assert!(err("mod_max_body = 2G\n").contains("at most 1G"));
         assert!(err("mod_max_response = 2G\n").contains("at most 1G"));
         assert!(

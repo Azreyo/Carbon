@@ -192,7 +192,11 @@ A mod **can**, for the requests routed to it:
 - **Run as an unprivileged user.** For port 443, grant `CAP_NET_BIND_SERVICE` or use a high port
   behind a reverse proxy.
 - **Keep the log directory separate from the web root**, and give it a directory of its own: the
-  sandbox allows writing to the whole directory that holds the log file.
+  sandbox allows writing to the whole directory that holds the log file. The server refuses to
+  start if the configuration file, the private key or the log is inside the web root.
+- **A configuration that is not understood does not start.** An unknown key, a mistyped value or
+  a key given twice is an error, so a typo cannot silently switch off HTTPS, the sandbox or a
+  mod's route.
 - **Set `sandbox = required`** on systems that should never run unconfined.
 - **Only load mods you have a reason to load.** Confinement limits the damage a mod can do; it
   does not make its answers trustworthy. Grant only the capabilities a mod needs.
