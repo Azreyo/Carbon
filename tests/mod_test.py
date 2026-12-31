@@ -184,6 +184,28 @@ def started():
         return None
 
 
+# --- threads ------------------------------------------------------------------
+def threads():
+    return len(os.listdir(f"/proc/{ARGS.pid}/task"))
+
+
+def test_threads():
+    """All threads exist from the start. A server that starts one when a
+    request needs it ends when the system refuses the thread."""
+    if not ARGS.pid:
+        return
+    before = threads()
+    seen = before
+    statuses = []
+    # A file that is not in the cache yet is read off the threads that serve
+    for path in ("/index.html", "/site/data.txt", "/site/page.html"):
+        statuses.append(get(path).status)
+        seen = max(seen, threads())
+    check("threads: a request for a file starts no thread",
+          statuses == [200, 200, 200] and seen == before,
+          f"{before} threads before, {seen} after, {statuses}")
+
+
 # --- the kernel's own sandbox -------------------------------------------------
 def test_sandbox():
     """The server under test confines itself (the default). What that means
@@ -1149,7 +1171,7 @@ def main():
         start_slow_message()
     except Exception as error:
         check("start_slow_message ran to the end", False, repr(error))
-    for test in (test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
+    for test in (test_threads, test_sandbox, test_headers, test_echo, test_kv, test_ws, test_buffers, test_trap, test_breaker, test_badret, test_spin,
                  test_hog, test_badptr, test_inject, test_file, test_leak, test_leak_warn,
                  test_sawtooth):
         try:

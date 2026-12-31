@@ -75,8 +75,10 @@ files in the web root, the log directory and the TLS key in its memory.
 ### Static files
 
 Request paths are normalised and then opened with `openat2(RESOLVE_BENEATH)` relative to the web
-root, with a `realpath` check as a fallback on kernels without `openat2`. Neither `..` segments
-nor symlinks lead outside the web root. Only `GET` and `HEAD` are served; other methods get `405`
+root. Where `openat2` is missing or forbidden, the path is opened one name at a time without
+following any symbolic link. Neither `..` segments nor symlinks lead outside the web root. File
+data held in memory is limited to 128 MiB in total, whatever clients request and however slowly
+they read; a file that does not fit is sent from disk. Only `GET` and `HEAD` are served; other methods get `405`
 and a request that announces a body gets `400`, and in both cases the connection is closed.
 
 ### TLS

@@ -399,6 +399,13 @@ check("unsupported HTTP version returns 505", status_of(head) == 505, head[:80])
 head, body = get("/escape.conf")
 if status_of(head) != 404:
     check("symlink escaping the web root is refused", status_of(head) == 403 and b"port" not in body, head[:80])
+head, body = get("/future.txt")
+if status_of(head) != 404:
+    check("a file dated after the year 9999 is served, without Last-Modified",
+          status_of(head) == 200 and body == b"far\n" and b"last-modified" not in head.lower()
+          and b"etag" in head.lower(), head[:200])
+    head, body = get("/index.html")
+    check("... and the server is still there", status_of(head) == 200, head[:80])
 head, body = get("/subdir")
 if status_of(head) != 404:
     check("directory request returns 403", status_of(head) == 403, head[:80])

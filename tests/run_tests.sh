@@ -31,6 +31,13 @@ echo "subdir index" > "$RUN_DIR/www/subdir/index.html"
 echo "plus" > "$RUN_DIR/www/a+b.txt"
 # Symlink pointing outside the web root must not be served
 ln -s "$ROOT/server.conf" "$RUN_DIR/www/escape.conf"
+# A file dated after the year 9999, which no HTTP date can name. Only where
+# the file system keeps such a date (tmpfs does, ext4 does not).
+echo "far" > "$RUN_DIR/www/future.txt"
+if ! touch -d @253402300800 "$RUN_DIR/www/future.txt" 2>/dev/null \
+    || [ "$(stat -c %Y "$RUN_DIR/www/future.txt")" != 253402300800 ]; then
+    rm -f "$RUN_DIR/www/future.txt"
+fi
 
 cat > "$RUN_DIR/server.conf" <<EOF
 running = true

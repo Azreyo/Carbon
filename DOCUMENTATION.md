@@ -371,8 +371,9 @@ A path that ends in `/` serves `index.html` in that directory. A directory named
 trailing slash gets 403. There are no directory listings. Hidden files are not treated specially.
 
 Files are opened with `openat2` and `RESOLVE_BENEATH`, so symbolic links may not lead outside the
-web root. On a kernel without `openat2` the resolved path is checked after opening. Only regular
-files are served.
+web root. Where `openat2` is missing (Linux before 5.6) or forbidden (the system call filter of
+some container runtimes), the path is opened one name at a time and no symbolic link is followed
+at all: a link inside the web root gets 403 there. Only regular files are served.
 
 | Status | Cause |
 |---|---|
@@ -385,7 +386,7 @@ files are served.
 
 A 200 response carries `Content-Type`, `Content-Length`, `ETag`, `Last-Modified` and
 `Cache-Control: public, max-age=86400`. The `ETag` is built from the file size and modification
-time. A request whose `If-None-Match` is `*` or contains the current `ETag` gets 304.
+time. A file dated after the year 9999 gets no `Last-Modified`. A request whose `If-None-Match` is `*` or contains the current `ETag` gets 304.
 `If-Modified-Since` and `Range` are not supported.
 
 ### MIME types
@@ -413,7 +414,18 @@ without a match is `text/plain`, other data is `application/octet-stream`, and a
 
 Files of up to 10 MiB are held in memory, at most 100 of them. The least recently used entry is
 removed first. An entry is used only while the size and modification time (in seconds) of the file
-are unchanged. Larger files are streamed from disk in pieces of 128 KiB.
+are unchanged: a file that is replaced within one second by another of the same size is served
+from the cache with its old content. Larger files are streamed from disk in pieces of 128 KiB.
+
+All file data in memory counts against one limit of 128 MiB: the cached files, their compressed
+copies, and files that have left the cache while a response still sends them. When a file does not
+fit, even after other entries were removed, it is streamed from disk like a large file, and
+without compression. Slow readers of many different files therefore cannot make the server hold
+more than this.
+
+Files are read and compressed on threads of their own: four per worker thread, at least 8 and at
+most 64. All of them are started at startup and none later, so the server does not depend on the
+system allowing a new thread while it runs.
 
 ### Compression
 
@@ -422,6 +434,7 @@ A static file is sent with `Content-Encoding: gzip` if all of the following hold
 - the client's `Accept-Encoding` allows `gzip`
 - the type is `text/*`, JavaScript, JSON, XML, SVG or WebAssembly
 - the file is cached (10 MiB or less) and at least 1024 bytes
+- the limit for file data in memory has room for the compressed copy
 - compression saves more than a tenth of the size
 
 The compressed body is made on first use and kept with the cache entry. Responses for compressible
@@ -833,6 +846,8 @@ the console and tries again on later lines.
 | Static path length | 2048 bytes | `MAX_URL_LENGTH` |
 | Largest cached file | 10 MiB | `MAX_CACHED_FILE` |
 | Cached files | 100 | `MAX_CACHED_ENTRIES` |
+| File data in memory | 128 MiB | `MAX_LOADED_BYTES` |
+| Threads for reading files | 4 per worker, 8 to 64 | `MIN_FILE_THREADS`, `MAX_FILE_THREADS` |
 | Smallest compressed file | 1024 bytes | `MIN_COMPRESS_SIZE` |
 | Rate limit window | 60 s | `WINDOW` |
 | Client body stall (proxy) | 30 s | `CLIENT_TIMEOUT` |

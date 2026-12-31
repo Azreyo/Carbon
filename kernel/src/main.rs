@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use carbon::config::{self, LogMode, Sandbox};
 use carbon::http::Kernel;
@@ -125,12 +127,17 @@ fn run(config: config::Config, config_path: &Path) -> ExitCode {
         );
     }
 
-    let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    runtime.enable_all();
-    runtime.worker_threads(match config.max_threads {
+    let workers = match config.max_threads {
         0 => cpus,
         threads => threads,
-    });
+    };
+    let file_threads = (workers * 4).clamp(MIN_FILE_THREADS, MAX_FILE_THREADS);
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all();
+    runtime.worker_threads(workers);
+    // The threads that read files and compress are a fixed set, see below
+    runtime.max_blocking_threads(file_threads);
+    runtime.thread_keep_alive(Duration::from_secs(365 * 24 * 3600));
     let runtime = match runtime.build() {
         Ok(runtime) => runtime,
         Err(err) => {
@@ -138,6 +145,21 @@ fn run(config: config::Config, config_path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let started = start_file_threads(&runtime, file_threads);
+    if started == 0 {
+        fatal!(
+            quiet,
+            Category::General,
+            "Cannot start a thread for reading files: is there a limit on the number of processes?"
+        );
+        return ExitCode::FAILURE;
+    }
+    if started < file_threads {
+        log_warn!(
+            Category::General,
+            "Only {started} of {file_threads} threads for reading files could be started"
+        );
+    }
     // Starts one instance of every mod; a mod that cannot run stops the start
     if let Err(message) = runtime.block_on(mods.start()) {
         fatal!(quiet, Category::Mod, "{message}");
@@ -168,6 +190,40 @@ fn run(config: config::Config, config_path: &Path) -> ExitCode {
 }
 
 /// Confines the process to what the configuration needs (`sandbox.rs`).
+/// Fewest and most threads that read files from disk and compress them.
+const MIN_FILE_THREADS: usize = 8;
+const MAX_FILE_THREADS: usize = 64;
+
+/// Starts all threads that read files, and returns how many there are now.
+///
+/// tokio starts such a thread when work arrives and lets it go when it is
+/// idle. If none is left and the system refuses a new one (the process limit
+/// of a container), tokio panics, which ends the server: a request for a
+/// file would do it. With every thread started here and kept, no request
+/// depends on starting one.
+fn start_file_threads(runtime: &tokio::runtime::Runtime, count: usize) -> usize {
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    for _ in 0..count {
+        let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+        // Each holds its thread until all are there, so that each gets its own
+        let hold = move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Without a single thread tokio panics here: the server does not start
+        runtime.spawn_blocking(hold);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while started.load(Ordering::SeqCst) < count && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    release.store(true, Ordering::SeqCst);
+    started.load(Ordering::SeqCst)
+}
+
 fn enter_sandbox(config: &config::Config, web_root: &Path) -> Result<(), String> {
     if config.sandbox == Sandbox::Off {
         log_warn!(

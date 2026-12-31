@@ -17,6 +17,7 @@ use http::header::{self, HeaderValue};
 use http::{Response, StatusCode};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
+use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat, openat2};
 use rustix::io::Errno;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -24,7 +25,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 use crate::http::{
     Body, RequestInfo, add_connection_headers, add_security_headers, empty, full, status_response,
 };
-use crate::services::cache::{CachedFile, FileCache, MAX_CACHED_FILE};
+use crate::services::cache::{Budget, CachedFile, FileCache, MAX_CACHED_FILE};
 use crate::services::{compress, mime};
 
 pub const MAX_URL_LENGTH: usize = 2048;
@@ -125,6 +126,18 @@ fn errno_status(err: Errno) -> StatusCode {
     }
 }
 
+/// The last second an HTTP date can name: 9999-12-31 23:59:59.
+const LAST_HTTP_DATE: u64 = 253_402_300_799;
+
+/// The `Last-Modified` value for a modification time in seconds since the
+/// epoch. A time before the epoch counts as the epoch. A time after the year
+/// 9999 has no HTTP date (and `httpdate` panics on it): `None`.
+fn last_modified(mtime: i64) -> Option<String> {
+    let seconds = u64::try_from(mtime).unwrap_or(0);
+    (seconds <= LAST_HTTP_DATE)
+        .then(|| httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(seconds)))
+}
+
 fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     if_none_match == "*" || if_none_match.contains(etag)
 }
@@ -192,23 +205,22 @@ impl StaticFiles {
                 Mode::empty(),
                 resolve,
             ) {
-                Ok(fd) => file = Some(File::from(fd)),
+                Ok(fd) => file = Some(fd),
                 Err(Errno::NOSYS) => self.no_openat2.store(true, Ordering::Relaxed),
+                // Not an answer about the file: opening for reading is only
+                // refused like this when something forbids the call itself
+                // (the system call filter of a container that does not know it)
+                Err(Errno::PERM) => {}
                 Err(err) => return Err(errno_status(err)),
             }
         }
         let file = match file {
             Some(file) => file,
-            None => {
-                // Old kernel: open, then check where the path really leads
-                let fd = openat(&self.root_dir, relative.as_str(), flags, Mode::empty())
-                    .map_err(errno_status)?;
-                match std::fs::canonicalize(self.root.join(&relative)) {
-                    Ok(resolved) if resolved.starts_with(&self.root) => File::from(fd),
-                    _ => return Err(StatusCode::FORBIDDEN),
-                }
-            }
+            None => self
+                .open_without_links(&relative, flags)
+                .map_err(errno_status)?,
         };
+        let file = File::from(file);
 
         let meta = file
             .metadata()
@@ -223,33 +235,72 @@ impl StaticFiles {
         Ok((file, meta, relative))
     }
 
-    /// Finds the file in the cache or reads it; large files stay on disk.
+    /// Opens a path below the root without `openat2`: one name at a time,
+    /// never through a symbolic link. Stricter than `openat2`, which follows
+    /// links that stay below the root, but it needs nothing but `openat` and
+    /// cannot be led out of the root by a link that is changed meanwhile.
+    fn open_without_links(&self, relative: &str, flags: OFlags) -> Result<OwnedFd, Errno> {
+        let directory = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut names = relative
+            .split('/')
+            .filter(|name| !name.is_empty())
+            .peekable();
+        let mut dir: Option<OwnedFd> = None;
+        while let Some(name) = names.next() {
+            // The sanitizer lets neither through; this function does not rely on it
+            if name == "." || name == ".." {
+                return Err(Errno::ACCESS);
+            }
+            let base = dir
+                .as_ref()
+                .map_or(self.root_dir.as_fd(), |dir| dir.as_fd());
+            if names.peek().is_none() {
+                let file = openat(base, name, flags | OFlags::NOFOLLOW, Mode::empty())?;
+                // Both calls worked without openat2: stop asking for it
+                self.no_openat2.store(true, Ordering::Relaxed);
+                return Ok(file);
+            }
+            dir = Some(openat(base, name, directory, Mode::empty())?);
+        }
+        Err(Errno::NOENT)
+    }
+
+    /// A file that is sent from disk piece by piece.
+    fn from_disk(file: File, size: u64, relative: &str) -> io::Result<Source> {
+        let mime = match mime::from_extension(relative) {
+            Some(mime) => mime,
+            None => {
+                let mut head = [0u8; SNIFF_LEN];
+                let n = file.read_at(&mut head, 0)?;
+                mime::sniff(&head[..n])
+            }
+        };
+        Ok(Source::Disk {
+            file,
+            size,
+            mime: mime.to_owned(),
+        })
+    }
+
+    /// Finds the file in the cache or reads it. Large files stay on disk,
+    /// and so does a file the memory budget has no room for.
     async fn load(&self, file: File, meta: &Metadata, relative: &str) -> io::Result<Source> {
         let (size, mtime) = (meta.len(), meta.mtime());
         if let Some(cached) = self.cache.get(relative, size, mtime) {
             return Ok(Source::Cached(cached));
         }
-
         if size > MAX_CACHED_FILE {
-            let mime = match mime::from_extension(relative) {
-                Some(mime) => mime,
-                None => {
-                    let mut head = [0u8; SNIFF_LEN];
-                    let n = file.read_at(&mut head, 0)?;
-                    mime::sniff(&head[..n])
-                }
-            };
-            return Ok(Source::Disk {
-                file,
-                size,
-                mime: mime.to_owned(),
-            });
+            return Self::from_disk(file, size, relative);
         }
+        let Some(reserved) = self.cache.room_for(size as usize) else {
+            return Self::from_disk(file, size, relative);
+        };
 
         // Reading can wait for the disk, so it runs off the async workers
         let data = tokio::task::spawn_blocking(move || {
             let mut data = Vec::with_capacity(size as usize);
-            io::Read::read_to_end(&mut io::Read::take(&file, MAX_CACHED_FILE), &mut data)?;
+            // No more than the room that was taken, should the file have grown
+            io::Read::read_to_end(&mut io::Read::take(&file, size), &mut data)?;
             Ok::<_, io::Error>(data)
         })
         .await
@@ -259,7 +310,7 @@ impl StaticFiles {
             .unwrap_or_else(|| mime::sniff(&data[..data.len().min(SNIFF_LEN)]));
         let cached = self
             .cache
-            .insert(relative, Bytes::from(data), mime.to_owned(), mtime);
+            .insert(relative, reserved.hold(data), mime.to_owned(), mtime);
         Ok(Source::Cached(cached))
     }
 
@@ -275,15 +326,15 @@ impl StaticFiles {
         };
 
         let etag = format!("\"{:x}-{:x}\"", meta.len(), meta.mtime() as u64);
-        let modified = UNIX_EPOCH + Duration::from_secs(meta.mtime().max(0) as u64);
-        let last_modified = httpdate::fmt_http_date(modified);
 
         let mut response = Response::new(empty());
         let headers = response.headers_mut();
         if let Ok(etag) = HeaderValue::from_str(&etag) {
             headers.insert(header::ETAG, etag);
         }
-        if let Ok(last_modified) = HeaderValue::from_str(&last_modified) {
+        if let Some(last_modified) = last_modified(meta.mtime())
+            && let Ok(last_modified) = HeaderValue::from_str(&last_modified)
+        {
             headers.insert(header::LAST_MODIFIED, last_modified);
         }
         headers.insert(
@@ -333,7 +384,7 @@ impl StaticFiles {
                     && compressible
                     && cached.data.len() >= compress::MIN_COMPRESS_SIZE
                 {
-                    gzip_body(&cached).await
+                    gzip_body(&cached, self.cache.budget()).await
                 } else {
                     None
                 };
@@ -357,11 +408,14 @@ impl StaticFiles {
 }
 
 /// The gzip body of a cached file, compressed on first use. None if
-/// compression failed or saves less than a tenth.
-async fn gzip_body(cached: &Arc<CachedFile>) -> Option<Bytes> {
+/// compression failed or saves less than a tenth, or if the memory budget
+/// has no room for the copy right now.
+async fn gzip_body(cached: &Arc<CachedFile>, budget: &Arc<Budget>) -> Option<Bytes> {
     if let Some(known) = cached.gzip.get() {
         return known.clone();
     }
+    // Room for the worst case before the work starts, cut down afterwards
+    let reserved = budget.reserve(cached.data.len())?;
     let cached = Arc::clone(cached);
     tokio::task::spawn_blocking(move || {
         cached
@@ -369,7 +423,7 @@ async fn gzip_body(cached: &Arc<CachedFile>) -> Option<Bytes> {
             .get_or_init(|| {
                 let size = cached.data.len();
                 let gzip = compress::gzip(&cached.data)?;
-                (gzip.len() < size - size / 10).then(|| Bytes::from(gzip))
+                (gzip.len() < size - size / 10).then(|| reserved.hold(gzip))
             })
             .clone()
     })
@@ -520,6 +574,88 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("secret.conf"), dir.join("www/escape.conf")).unwrap();
         std::os::unix::fs::symlink("index.html", dir.join("www/inside.html")).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_date_past_the_year_9999_has_no_last_modified() {
+        assert_eq!(
+            last_modified(0).as_deref(),
+            Some("Thu, 01 Jan 1970 00:00:00 GMT")
+        );
+        assert_eq!(last_modified(-5), last_modified(0));
+        assert_eq!(
+            last_modified(LAST_HTTP_DATE as i64).as_deref(),
+            Some("Fri, 31 Dec 9999 23:59:59 GMT")
+        );
+        // httpdate panics on these, and a panic ends the server
+        assert_eq!(last_modified(LAST_HTTP_DATE as i64 + 1), None);
+        assert_eq!(last_modified(i64::MAX), None);
+        assert!(last_modified(i64::MIN).is_some());
+    }
+
+    #[test]
+    fn without_openat2_no_link_is_followed() {
+        let dir = scratch_root("nolinks");
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        std::fs::write(dir.join("outside/file.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("www/out")).unwrap();
+        std::os::unix::fs::symlink("sub", dir.join("www/alias")).unwrap();
+        let files = StaticFiles::new(dir.join("www").to_str().unwrap()).unwrap();
+        files.no_openat2.store(true, Ordering::Relaxed);
+
+        assert_eq!(files.open("/").unwrap().2, "index.html");
+        assert_eq!(files.open("/sub/").unwrap().2, "sub/index.html");
+        assert!(files.open("/sub/index.html").is_ok());
+        // A link out of the root, as a file and as a directory on the way
+        assert_eq!(
+            files.open("/escape.conf").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(files.open("/out/file.txt").is_err());
+        // Links that stay inside are not followed either
+        assert_eq!(
+            files.open("/inside.html").unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(files.open("/alias/index.html").is_err());
+        assert_eq!(files.open("/sub").unwrap_err(), StatusCode::FORBIDDEN);
+        assert_eq!(files.open("/missing").unwrap_err(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            files.open("/index.html/x").unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_the_budget_has_no_room_for_is_sent_from_disk() {
+        let dir = scratch_root("budget");
+        std::fs::write(dir.join("www/a.bin"), vec![1u8; 600]).unwrap();
+        std::fs::write(dir.join("www/b.bin"), vec![2u8; 600]).unwrap();
+        let mut files = StaticFiles::new(dir.join("www").to_str().unwrap()).unwrap();
+        files.cache = FileCache::with_budget(1000);
+        let load = async |path: &str| {
+            let (file, meta, relative) = files.open(path).unwrap();
+            files.load(file, &meta, &relative).await.unwrap()
+        };
+
+        // A response in flight holds a.bin
+        let Source::Cached(a) = load("/a.bin").await else {
+            panic!("a.bin should be loaded");
+        };
+        assert_eq!(files.cache.budget().used(), 600);
+        // b.bin does not fit beside it, whatever leaves the cache
+        assert!(matches!(
+            load("/b.bin").await,
+            Source::Disk { size: 600, .. }
+        ));
+        assert_eq!(files.cache.budget().used(), 600);
+        drop(a);
+        assert_eq!(files.cache.budget().used(), 0);
+        assert!(matches!(load("/b.bin").await, Source::Cached(_)));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
